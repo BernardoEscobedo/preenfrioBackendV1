@@ -37,3 +37,5 @@ coverage/
 # Evidencias fotográficas subidas por los usuarios (datos de clientes):
 # viven en disco del servidor, nunca en el repositorio.
 uploads/
+
+node_modules/

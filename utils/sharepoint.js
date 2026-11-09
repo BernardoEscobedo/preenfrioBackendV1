@@ -1,177 +1,158 @@
 // ============================================================================
-// CLIENTE DE SHAREPOINT (Microsoft Graph)
+// SHAREPOINT · evidencias (fotos y videos) vía Microsoft Graph
 // ============================================================================
-// Las evidencias (fotos y videos) viven en una biblioteca de documentos de
-// SharePoint, no en el servidor. El backend nunca recibe el archivo:
+// Lo usan evidencias.controller.js (despachos y pulpeos) y
+// tarimas.controller.js (pulpeo por tarima).
 //
-//   1. El backend crea una SESIÓN DE CARGA en SharePoint y le da al
-//      frontend la URL (preautenticada, caduca en horas).
-//   2. El frontend sube el archivo DIRECTO a esa URL, en pedazos.
-//   3. El frontend avisa al backend con el id del archivo; el backend lo
-//      verifica en SharePoint y lo registra en la BD.
+// AUTENTICACIÓN: app de Entra ID con client credentials (sin usuario).
+//   Permiso recomendado: Microsoft Graph · Application · Sites.Selected,
+//   con rol "write" concedido SOLO al sitio de evidencias.
 //
-//   Para VER un archivo, el backend pide a Graph un enlace de descarga
-//   temporal y se lo da al frontend. El enlace caduca en minutos: las fotos
-//   nunca quedan públicas.
+// VARIABLES (.env y Render → Environment)
+//   SP_TENANT_ID       Directory (tenant) ID
+//   SP_CLIENT_ID       Application (client) ID
+//   SP_CLIENT_SECRET   Valor del secreto (no el "Secret ID")
+//   SP_SITE_ID         id del sitio (Graph)       → scripts/idsSharepoint.js
+//   SP_DRIVE_ID        id de la biblioteca (drive) → scripts/idsSharepoint.js
+//   SP_CARPETA_RAIZ    opcional · carpeta base dentro de la biblioteca
+//                      (por defecto "Preenfrio/Evidencias")
 //
-//   Resultado: Render no carga ni un byte de las fotos o videos.
-//
-// ---- VARIABLES DE ENTORNO (Render → Environment) ----
-//   SP_TENANT_ID       Id del tenant de Chanitos (Azure AD / Entra ID)
-//   SP_CLIENT_ID       Id de la aplicación registrada en Entra ID
-//   SP_CLIENT_SECRET   Secreto de esa aplicación
-//   SP_DRIVE_ID        Id de la biblioteca de documentos donde se guardan
-//   SP_CARPETA_RAIZ    Carpeta base dentro de la biblioteca
-//                      (opcional, por defecto "Preenfrio/Evidencias")
-//
-// ---- PERMISOS ----
-//   La aplicación necesita el permiso de aplicación de Graph
-//   "Sites.Selected", concedido SOLO sobre el sitio de evidencias. Es el
-//   mínimo: la app no puede leer ningún otro sitio de la empresa.
-//   (Files.ReadWrite.All también funciona, pero da acceso a TODO SharePoint.)
-//
-// Usa fetch nativo (Node 18+): no requiere dependencias nuevas.
+// FLUJO DE CARGA (el archivo nunca pasa por el backend)
+//   crearSesionCarga → el navegador hace PUT a uploadUrl → obtenerArchivo
+//   para verificar → si no cuadra, eliminarArchivo.
 // ============================================================================
 
 const GRAPH = "https://graph.microsoft.com/v1.0";
 
-const CARPETA_RAIZ = (process.env.SP_CARPETA_RAIZ || "Preenfrio/Evidencias")
-    .replace(/^\/+|\/+$/g, "");
+const cfg = () => ({
+    tenant: process.env.SP_TENANT_ID,
+    cliente: process.env.SP_CLIENT_ID,
+    secreto: process.env.SP_CLIENT_SECRET,
+    sitio: process.env.SP_SITE_ID,
+    biblioteca: process.env.SP_DRIVE_ID,
+    raiz: process.env.SP_CARPETA_RAIZ || "Preenfrio/Evidencias"
+});
 
-/** true si están todas las variables. Sin ellas, el módulo responde 503. */
-export const sharepointConfigurado = () =>
-    Boolean(
-        process.env.SP_TENANT_ID &&
-        process.env.SP_CLIENT_ID &&
-        process.env.SP_CLIENT_SECRET &&
-        process.env.SP_DRIVE_ID
-    );
-
-// ----------------------------------------------------------------------------
-// Token de aplicación (client credentials), con caché
-// ----------------------------------------------------------------------------
-// El token dura ~1 hora. Se reutiliza hasta un minuto antes de vencer para
-// no pedir uno nuevo en cada petición.
-let cacheToken = { valor: null, expira: 0 };
-
-const obtenerToken = async () => {
-    if (cacheToken.valor && Date.now() < cacheToken.expira - 60_000) {
-        return cacheToken.valor;
-    }
-
-    const respuesta = await fetch(
-        `https://login.microsoftonline.com/${process.env.SP_TENANT_ID}/oauth2/v2.0/token`,
-        {
-            method: "POST",
-            headers: { "Content-Type": "application/x-www-form-urlencoded" },
-            body: new URLSearchParams({
-                client_id: process.env.SP_CLIENT_ID,
-                client_secret: process.env.SP_CLIENT_SECRET,
-                scope: "https://graph.microsoft.com/.default",
-                grant_type: "client_credentials"
-            })
-        }
-    );
-
-    const datos = await respuesta.json();
-
-    if (!respuesta.ok) {
-        const error = new Error(
-            `No se pudo autenticar con Microsoft: ${datos.error_description || datos.error || respuesta.status}`
-        );
-        error.status = 502;
-        throw error;
-    }
-
-    cacheToken = {
-        valor: datos.access_token,
-        expira: Date.now() + Number(datos.expires_in) * 1000
-    };
-
-    return cacheToken.valor;
+/** ¿Están todas las variables? Sin ellas los endpoints responden 503. */
+export const sharepointConfigurado = () => {
+    const c = cfg();
+    return Boolean(c.tenant && c.cliente && c.secreto && c.biblioteca);
 };
 
-// ----------------------------------------------------------------------------
-// Llamada genérica a Graph
-// ----------------------------------------------------------------------------
-const graph = async (metodo, ruta, cuerpo = null) => {
-    const token = await obtenerToken();
+export const idBiblioteca = () => process.env.SP_DRIVE_ID;
 
-    const respuesta = await fetch(`${GRAPH}${ruta}`, {
+// ----------------------------------------------------------------------------
+// Errores con status (el controller responde 502/404 según el caso)
+// ----------------------------------------------------------------------------
+export class ErrorGraph extends Error {
+    constructor(status, mensaje, codigo) {
+        super(mensaje);
+        this.status = status;
+        this.codigo = codigo;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Token (se guarda en memoria hasta 5 min antes de caducar)
+// ----------------------------------------------------------------------------
+let token = null;
+let caduca = 0;
+
+const obtenerToken = async () => {
+    if (token && Date.now() < caduca) return token;
+    const c = cfg();
+    const r = await fetch(`https://login.microsoftonline.com/${c.tenant}/oauth2/v2.0/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+            client_id: c.cliente,
+            client_secret: c.secreto,
+            scope: "https://graph.microsoft.com/.default",
+            grant_type: "client_credentials"
+        })
+    });
+    const datos = await r.json().catch(() => ({}));
+    if (!r.ok) {
+        throw new ErrorGraph(r.status, `No se pudo autenticar con Microsoft: ${datos.error_description ?? datos.error ?? r.statusText}`, datos.error);
+    }
+    token = datos.access_token;
+    caduca = Date.now() + (Number(datos.expires_in ?? 3600) - 300) * 1000;
+    return token;
+};
+
+const graph = async (metodo, ruta, cuerpo) => {
+    const r = await fetch(`${GRAPH}${ruta}`, {
         method: metodo,
         headers: {
-            Authorization: `Bearer ${token}`,
+            Authorization: `Bearer ${await obtenerToken()}`,
             ...(cuerpo ? { "Content-Type": "application/json" } : {})
         },
         body: cuerpo ? JSON.stringify(cuerpo) : undefined
     });
-
-    // DELETE responde 204 sin cuerpo
-    if (respuesta.status === 204) return null;
-
-    const datos = await respuesta.json().catch(() => ({}));
-
-    if (!respuesta.ok) {
-        const error = new Error(
-            `SharePoint respondió ${respuesta.status}: ${datos?.error?.message || "sin detalle"}`
-        );
-        error.status = respuesta.status;
-        error.graphCode = datos?.error?.code;
-        throw error;
+    if (r.status === 204) return null;
+    const datos = await r.json().catch(() => ({}));
+    if (!r.ok) {
+        throw new ErrorGraph(r.status, datos?.error?.message ?? r.statusText, datos?.error?.code);
     }
-
     return datos;
 };
 
-/** Codifica cada segmento de una ruta sin romper las diagonales. */
-const codificarRuta = (ruta) =>
-    ruta.split("/").filter(Boolean).map(encodeURIComponent).join("/");
-
-const driveId = () => process.env.SP_DRIVE_ID;
-
 // ----------------------------------------------------------------------------
-// API pública del módulo
+// Rutas
 // ----------------------------------------------------------------------------
+// SharePoint no acepta " * : < > ? / \ | # % en nombres de carpeta.
+const limpiar = (s) => String(s ?? "").replace(/["*:<>?/\\|#%]/g, "-").replace(/\s+/g, " ").trim() || "-";
 
-/** Ruta completa de una subcarpeta, dentro de la carpeta raíz. */
-export const rutaEvidencias = (...segmentos) =>
-    [CARPETA_RAIZ, ...segmentos].filter(Boolean).join("/");
+/** "Preenfrio/Evidencias/Pulpeos/2026/B261026-01/tarima-1" (sin codificar). */
+export const rutaEvidencias = (...partes) =>
+    [...cfg().raiz.split("/").filter(Boolean), ...partes].map(limpiar).join("/");
 
-/**
- * Crea una sesión de carga para subir un archivo directo desde el frontend.
- * Las carpetas intermedias que no existan las crea SharePoint.
- *
- * conflictBehavior 'fail': si ya existe un archivo con ese nombre, falla.
- * Los nombres los genera el backend y son únicos, así que nunca se pisa
- * una evidencia existente.
- *
- * @returns {{ uploadUrl: string, expirationDateTime: string }}
- */
-export const crearSesionCarga = async (carpeta, nombreArchivo) => {
-    const ruta = codificarRuta(`${carpeta}/${nombreArchivo}`);
+const codificar = (ruta) => ruta.split("/").map(encodeURIComponent).join("/");
 
-    return graph(
-        "POST",
-        `/drives/${driveId()}/root:/${ruta}:/createUploadSession`,
-        {
-            item: {
-                "@microsoft.graph.conflictBehavior": "fail",
-                name: nombreArchivo
-            }
+/** Crea las carpetas que falten, de la raíz hacia abajo. */
+const asegurarCarpeta = async (ruta) => {
+    const drive = cfg().biblioteca;
+    let padre = "";
+    for (const nombre of ruta.split("/")) {
+        const destino = padre ? `/drives/${drive}/root:/${codificar(padre)}:/children` : `/drives/${drive}/root/children`;
+        try {
+            await graph("POST", destino, { name: nombre, folder: {}, "@microsoft.graph.conflictBehavior": "fail" });
+        } catch (e) {
+            if (e.status !== 409) throw e; // 409 = ya existía
         }
-    );
+        padre = padre ? `${padre}/${nombre}` : nombre;
+    }
 };
 
-/**
- * Metadatos de un archivo. Incluye "@microsoft.graph.downloadUrl", el
- * enlace de descarga preautenticado que caduca en unos minutos.
- */
+// ----------------------------------------------------------------------------
+// Operaciones que usan los controllers
+// ----------------------------------------------------------------------------
+
+/** Sesión de carga para subir directo desde el navegador. */
+export const crearSesionCarga = async (carpeta, nombreArchivo) => {
+    const drive = cfg().biblioteca;
+    const ruta = `/drives/${drive}/root:/${codificar(`${carpeta}/${nombreArchivo}`)}:/createUploadSession`;
+    const cuerpo = { item: { "@microsoft.graph.conflictBehavior": "fail", name: nombreArchivo } };
+    try {
+        return await graph("POST", ruta, cuerpo);
+    } catch (e) {
+        if (e.status !== 404) throw e;
+        await asegurarCarpeta(carpeta);
+        return graph("POST", ruta, cuerpo);
+    }
+};
+
+/** El archivo según SharePoint (incluye @microsoft.graph.downloadUrl temporal). */
 export const obtenerArchivo = async (itemId) =>
-    graph("GET", `/drives/${driveId()}/items/${encodeURIComponent(itemId)}`);
+    graph("GET", `/drives/${cfg().biblioteca}/items/${encodeURIComponent(itemId)}`);
 
-/** Elimina un archivo. Va a la papelera de reciclaje del sitio. */
+/** A la papelera de reciclaje del sitio. */
 export const eliminarArchivo = async (itemId) =>
-    graph("DELETE", `/drives/${driveId()}/items/${encodeURIComponent(itemId)}`);
+    graph("DELETE", `/drives/${cfg().biblioteca}/items/${encodeURIComponent(itemId)}`);
 
-/** Id de la biblioteca configurada, para guardarlo junto a cada evidencia. */
-export const idBiblioteca = () => driveId();
+/** Diagnóstico: datos de la biblioteca. */
+export const infoBiblioteca = async () => graph("GET", `/drives/${cfg().biblioteca}?$select=id,name,webUrl,driveType`);
+
+/** Uso interno de los scripts. */
+export const _graph = graph;
+export const _asegurarCarpeta = asegurarCarpeta;
