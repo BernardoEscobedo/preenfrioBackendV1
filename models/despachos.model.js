@@ -4,61 +4,81 @@ import { db } from "../database/connection.database.js";
 // DESPACHOS
 // ============================================================================
 // El despacho es un DOCUMENTO: folio, transporte, cita y cliente. El picking
-// (quÃ© fruta se sube) vive en despachos_detalle, y puede venir de VARIAS
-// cÃ¡maras: por eso se arma desde el documento y no desde cada cÃ¡mara.
+// (qué fruta se sube) vive en despachos_detalle, y puede venir de VARIAS
+// cámaras o directo de finca.
 //
-// âš ï¸ UNA SOLA VÃA DE DESCUENTO
-//   Agregar una lÃ­nea de picking dispara trg_despacho_detalle_movimiento
-//   (BEFORE INSERT), que genera el movimiento tipo 3. Es ESE movimiento â€”
-//   con su propio trigger â€” el que descuenta la cÃ¡mara.
+// ⚠️ UNA SOLA VÍA DE DESCUENTO
+//   Agregar una línea de picking dispara trg_despacho_detalle_movimiento
+//   (BEFORE INSERT), que genera el movimiento tipo 3. Es ESE movimiento el
+//   que descuenta la cámara. Este modelo NUNCA escribe en ocupaciones_camaras.
 //
-//   Quitar una lÃ­nea borra ese movimiento, y trg_revertir_movimiento (v2.5)
-//   devuelve la fruta. Este modelo NUNCA escribe en ocupaciones_camaras.
-//
-// âš ï¸ LOS TOTALES NO SE CAPTURAN
+// ⚠️ LOS TOTALES NO SE CAPTURAN
 //   despachos.cantidad_tarimas y cantidad_cajas los mantiene
 //   trg_recalcular_totales_despacho sumando el detalle.
 //
-// âš ï¸ INOCUIDAD POR DESPACHO
-//   La inspecciÃ³n de la unidad se guarda en el propio despacho:
-//       inocuidad                NULL pendiente Â· 0 rechazada Â· 1 aprobada
-//       inocuidad_fecha          la pone la BD (trg_validar_cierre)
-//       inocuidad_id_usuario     el usuario de la sesiÃ³n
-//       inocuidad_observaciones  texto libre
+// ⚠️ AUDITORÍA OBLIGATORIA (fn_auditar_inocuidad_cierre_despacho)
+//   Todo cambio de ESTADO, INOCUIDAD o TRANSPORTE del despacho lo registra
+//   el trigger en despachos_auditoria, y EXIGE que la transacción traiga
+//   app.id_usuario (si no, rechaza la operación). El motivo sale de
+//   app.motivo.
 //
-//   trg_validar_cierre (BEFORE INSERT OR UPDATE) ademÃ¡s:
-//     Â· borra la inspecciÃ³n si cambia el transporte de un borrador
-//     Â· impide cambiar transporte o inspecciÃ³n de un despacho cerrado
-//     Â· no deja cerrar sin lÃ­neas ni sin inocuidad = 1
-//     Â· no deja cerrar con fruta de otro cliente salvo que la transacciÃ³n
-//       traiga app.confirmar_reasignacion = '1'
+//   Por eso esas operaciones van con enTransaccion(), que fija los dos
+//   valores con set_config(..., true): solo viven dentro de la transacción.
+//
+// ⚠️ COLUMNAS DE INSPECCIÓN SEGÚN TU ESQUEMA
+//   La inspección escribe solo las columnas que existen en la tabla
+//   despachos (inocuidad siempre; usuario y observaciones si existen). Se
+//   consulta information_schema una vez.
 //
 // ESTADOS
-//   1 = borrador  se puede editar, agregar lÃ­neas, inspeccionar y eliminar
-//   2 = cerrado   ya saliÃ³; solo admite correcciÃ³n auditada
-//
-//   NO existe "cancelado" a propÃ³sito: un despacho o saliÃ³ o no saliÃ³.
-//
-// ALCANCE POR CÃMARA
-//   El documento no tiene cÃ¡mara â€” la tienen sus lÃ­neas. Un supervisor ve
-//   los despachos que llevan fruta de SUS cÃ¡maras, mÃ¡s los borradores
-//   vacÃ­os (que todavÃ­a no tienen planta asignada).
-//
-// CORRECCIÃ“N DE LA AUDITORÃA
-//   getDisponibleParaPicking no tenÃ­a ORDER BY y confiaba en el orden de la
-//   vista. En PostgreSQL, en cuanto se aplica un WHERE sobre una vista, ese
-//   orden deja de estar garantizado: el picking podÃ­a dejar de mostrar
-//   primero lo crÃ­tico sin que nadie lo notara.
+//   1 = borrador  se puede editar, agregar líneas, inspeccionar y eliminar
+//   2 = cerrado   ya salió; solo admite corrección auditada
 // ============================================================================
 
 // ----------------------------------------------------------------------------
-// Listado â€” lee vw_despachos
+// Transacción con contexto de auditoría
 // ----------------------------------------------------------------------------
-// EL FILTRO DE ALCANCE ES POR EXISTENCIA DE LÃNEA
-//   Â· EXISTS     â†’ alguna de sus lÃ­neas sale de una cÃ¡mara del alcance
-//   Â· NOT EXISTS â†’ es un borrador todavÃ­a sin lÃ­neas
+const enTransaccion = async ({ id_usuario, motivo = null, confirmarReasignacion = false }, trabajo) => {
+    const client = await db.connect();
+    try {
+        await client.query("BEGIN");
+        await client.query(
+            `SELECT set_config('app.id_usuario', $1, true),
+                    set_config('app.motivo', $2, true),
+                    set_config('app.confirmar_reasignacion', $3, true)`,
+            [id_usuario ? String(id_usuario) : "", motivo ? String(motivo).slice(0, 250) : "", confirmarReasignacion ? "1" : ""]
+        );
+        const resultado = await trabajo(client);
+        await client.query("COMMIT");
+        return resultado;
+    } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+    } finally {
+        client.release();
+    }
+};
+
+let columnasDespachos = null;
+const getColumnasDespachos = async (ejecutor) => {
+    if (!columnasDespachos) {
+        const r = await ejecutor.query(
+            `SELECT column_name FROM information_schema.columns
+             WHERE table_schema = 'public' AND table_name = 'despachos'`
+        );
+        columnasDespachos = new Set(r.rows.map((x) => x.column_name));
+    }
+    return columnasDespachos;
+};
+
+// ----------------------------------------------------------------------------
+// Listado — lee vw_despachos
+// ----------------------------------------------------------------------------
+// Alcance por existencia de línea:
+//   · EXISTS     → alguna de sus líneas sale de una cámara del alcance
+//   · NOT EXISTS → borrador sin líneas, o despacho solo con fruta directa
 //
-// ?inocuidad: 1 aprobada Â· 0 rechazada Â· 'pendiente' sin inspecciÃ³n
+// ?inocuidad: 1 aprobada · 0 rechazada · 'pendiente' sin inspección
 const getDespachos = async (
     {
         estado = null,
@@ -96,6 +116,7 @@ const getDespachos = async (
               OR NOT EXISTS (
                   SELECT 1 FROM despachos_detalle dd
                   WHERE dd.id_despacho = v.id_despacho
+                    AND dd.id_camara_origen IS NOT NULL
               )
           )
           AND ($8::INT IS NULL OR v.inocuidad = $8)
@@ -103,39 +124,21 @@ const getDespachos = async (
         ORDER BY v.fecha_despacho DESC, v.id_despacho DESC
         LIMIT 500
         `,
-        [
-            estado,
-            id_cc,
-            id_transporte,
-            fecha_desde,
-            fecha_hasta,
-            buscar,
-            camaras,
-            inocuidad,
-            inocuidad_pendiente
-        ]
+        [estado, id_cc, id_transporte, fecha_desde, fecha_hasta, buscar, camaras, inocuidad, inocuidad_pendiente]
     );
     return result.rows;
 };
 
-// Un despacho por id, sin filtrar alcance.
-// El controller compara despuÃ©s para distinguir 404 de 403.
+// Un despacho por id, sin filtrar alcance (el controller distingue 404/403).
 const getDespachoById = async (id_despacho) => {
-    const result = await db.query(
-        `SELECT * FROM vw_despachos WHERE id_despacho = $1`,
-        [id_despacho]
-    );
+    const result = await db.query(`SELECT * FROM vw_despachos WHERE id_despacho = $1`, [id_despacho]);
     return result.rows[0];
 };
 
-// El picking completo, con la trazabilidad de cada lÃ­nea.
+// El picking completo, con la trazabilidad de cada línea.
 const getDetalle = async (id_despacho) => {
     const result = await db.query(
-        `
-        SELECT * FROM vw_despachos_detalle
-        WHERE id_despacho = $1
-        ORDER BY id_detalle
-        `,
+        `SELECT * FROM vw_despachos_detalle WHERE id_despacho = $1 ORDER BY id_detalle`,
         [id_despacho]
     );
     return result.rows;
@@ -144,225 +147,141 @@ const getDetalle = async (id_despacho) => {
 // ----------------------------------------------------------------------------
 // Alta del documento
 // ----------------------------------------------------------------------------
-// El folio se genera en la BD con fn_generar_folio_despacho(), que consume
-// la secuencia seq_folio_despacho (numeraciÃ³n de negocio desde 70000).
-// Calcularlo con MAX(folio)+1 abrirÃ­a una ventana de carrera.
-//
-// Nace en estado 1 (borrador) y con la inspecciÃ³n PENDIENTE (inocuidad
-// NULL): trg_validar_cierre exige que se cree en borrador.
-const createDespacho = async ({
-    id_transporte,
-    fecha_despacho,
-    hora_salida,
-    id_cc,
-    orden_venta,
-    cita,
-    fecha_cita,
-    temperatura_salida,
-    observaciones
-}) => {
-    const result = await db.query(
-        `
-        INSERT INTO despachos (
-            folio_despacho, id_transporte, fecha_despacho, hora_salida,
-            id_cc, orden_venta, cita, fecha_cita,
-            temperatura_salida, observaciones, estado
-        )
-        VALUES (
-            fn_generar_folio_despacho(), $1, $2, $3,
-            $4, $5, $6, $7,
-            $8, $9, 1
-        )
-        RETURNING *
-        `,
-        [
-            id_transporte,
-            fecha_despacho,
-            hora_salida,
-            id_cc,
-            orden_venta,
-            cita,
-            fecha_cita,
-            temperatura_salida,
-            observaciones
-        ]
-    );
-    return result.rows[0];
-};
+// El folio lo genera la BD (fn_generar_folio_despacho). Nace en borrador con
+// la inspección pendiente. El INSERT también lo audita el trigger.
+const createDespacho = async (
+    { id_transporte, fecha_despacho, hora_salida, id_cc, orden_venta, cita, fecha_cita, temperatura_salida, observaciones },
+    { id_usuario = null } = {}
+) =>
+    enTransaccion({ id_usuario, motivo: "Alta del despacho" }, async (c) => {
+        const result = await c.query(
+            `
+            INSERT INTO despachos (
+                folio_despacho, id_transporte, fecha_despacho, hora_salida,
+                id_cc, orden_venta, cita, fecha_cita,
+                temperatura_salida, observaciones, estado
+            )
+            VALUES (fn_generar_folio_despacho(), $1, $2, $3, $4, $5, $6, $7, $8, $9, 1)
+            RETURNING *
+            `,
+            [id_transporte, fecha_despacho, hora_salida, id_cc, orden_venta, cita, fecha_cita, temperatura_salida, observaciones]
+        );
+        return result.rows[0];
+    });
 
 // ----------------------------------------------------------------------------
-// EdiciÃ³n del encabezado
+// Edición del encabezado
 // ----------------------------------------------------------------------------
-// NO toca cantidad_tarimas ni cantidad_cajas: los deriva el trigger.
-// Tampoco el folio, el estado ni la inspecciÃ³n, que tienen su propia vÃ­a.
-//
-// âš ï¸ Si cambia id_transporte en un borrador, trg_validar_cierre BORRA la
-// inspecciÃ³n: la caja que se revisÃ³ ya no es la que va a cargar.
+// NO toca totales, folio, estado ni inspección.
+// ⚠️ Si cambia id_transporte en un borrador, trg_validar_cierre BORRA la
+// inspección y el trigger de auditoría registra el cambio (exige usuario).
 const updateDespacho = async (
     id_despacho,
-    {
-        id_transporte,
-        fecha_despacho,
-        hora_salida,
-        id_cc,
-        orden_venta,
-        cita,
-        fecha_cita,
-        temperatura_salida,
-        observaciones
-    }
-) => {
-    const result = await db.query(
-        `
-        UPDATE despachos
-        SET
-            id_transporte = $2,
-            fecha_despacho = $3,
-            hora_salida = $4,
-            id_cc = $5,
-            orden_venta = $6,
-            cita = $7,
-            fecha_cita = $8,
-            temperatura_salida = $9,
-            observaciones = $10
-        WHERE id_despacho = $1
-        RETURNING *
-        `,
-        [
-            id_despacho,
-            id_transporte,
-            fecha_despacho,
-            hora_salida,
-            id_cc,
-            orden_venta,
-            cita,
-            fecha_cita,
-            temperatura_salida,
-            observaciones
-        ]
-    );
-    return result.rows[0];
-};
+    { id_transporte, fecha_despacho, hora_salida, id_cc, orden_venta, cita, fecha_cita, temperatura_salida, observaciones },
+    { id_usuario = null, motivo = null } = {}
+) =>
+    enTransaccion({ id_usuario, motivo: motivo || "Edición del despacho" }, async (c) => {
+        const result = await c.query(
+            `
+            UPDATE despachos
+            SET id_transporte = $2,
+                fecha_despacho = $3,
+                hora_salida = $4,
+                id_cc = $5,
+                orden_venta = $6,
+                cita = $7,
+                fecha_cita = $8,
+                temperatura_salida = $9,
+                observaciones = $10
+            WHERE id_despacho = $1
+            RETURNING *
+            `,
+            [id_despacho, id_transporte, fecha_despacho, hora_salida, id_cc, orden_venta, cita, fecha_cita, temperatura_salida, observaciones]
+        );
+        return result.rows[0];
+    });
 
 // ----------------------------------------------------------------------------
-// INSPECCIÃ“N DE INOCUIDAD
+// INSPECCIÓN DE INOCUIDAD (solo borradores)
 // ----------------------------------------------------------------------------
-// Solo borradores (estado = 1). La fecha NO se manda: la asigna
-// trg_validar_cierre con CURRENT_TIMESTAMP. El usuario sale de la sesiÃ³n.
-//
-// Devuelve undefined si el despacho no existe o ya no estÃ¡ en borrador.
-const registrarInocuidad = async (
-    id_despacho,
-    { inocuidad, id_usuario, observaciones }
-) => {
-    const result = await db.query(
-        `
-        UPDATE despachos
-        SET inocuidad = $1,
-            inocuidad_id_usuario = $2,
-            inocuidad_observaciones = $3
-        WHERE id_despacho = $4 AND estado = 1
-        RETURNING *
-        `,
-        [inocuidad, id_usuario, observaciones, id_despacho]
+// La fecha la asigna la BD. Solo se escriben las columnas que existen.
+// Devuelve undefined si el despacho no existe o ya no está en borrador.
+const registrarInocuidad = async (id_despacho, { inocuidad, id_usuario, observaciones }) =>
+    enTransaccion(
+        { id_usuario, motivo: inocuidad === 1 ? "Inspección de inocuidad: aprobada" : "Inspección de inocuidad: rechazada" },
+        async (c) => {
+            const existentes = await getColumnasDespachos(c);
+            const posibles = [
+                ["inocuidad", inocuidad],
+                ["inocuidad_id_usuario", id_usuario],
+                ["inocuidad_observaciones", observaciones]
+            ].filter(([col]) => existentes.has(col));
+
+            const sets = posibles.map(([col], i) => `${col} = $${i + 2}`).join(", ");
+            const result = await c.query(
+                `UPDATE despachos SET ${sets} WHERE id_despacho = $1 AND estado = 1 RETURNING *`,
+                [id_despacho, ...posibles.map(([, v]) => v)]
+            );
+            return result.rows[0];
+        }
     );
-    return result.rows[0];
-};
 
 // ----------------------------------------------------------------------------
-// AuditorÃ­a (uso interno)
+// Auditoría manual (uso interno)
 // ----------------------------------------------------------------------------
-// Recibe el ejecutor (db o un cliente dentro de transacciÃ³n) para poder
-// registrarse junto con el cierre.
-const insertarAuditoria = async (
-    ejecutor,
-    { id_despacho, estado_al_editar, motivo, cambios, id_usuario }
-) => {
+// Para lo que el trigger no ve: correcciones de datos administrativos de un
+// despacho cerrado y el detalle de una reasignación.
+const insertarAuditoria = async (ejecutor, { id_despacho, estado_al_editar, motivo, cambios, id_usuario }) => {
     const result = await ejecutor.query(
         `
-        INSERT INTO despachos_auditoria (
-            id_despacho, estado_al_editar, motivo, cambios, id_usuario
-        )
+        INSERT INTO despachos_auditoria (id_despacho, estado_al_editar, motivo, cambios, id_usuario)
         VALUES ($1, $2, $3, $4, $5)
         RETURNING *
         `,
-        [id_despacho, estado_al_editar, motivo, cambios, id_usuario]
+        [id_despacho, estado_al_editar, String(motivo ?? "").slice(0, 250), String(cambios ?? "").slice(0, 1000), id_usuario]
     );
     return result.rows[0];
 };
 
 // ----------------------------------------------------------------------------
-// Cerrar: el camiÃ³n saliÃ³.
+// Cerrar: el camión salió.
 // ----------------------------------------------------------------------------
-// Va en TRANSACCIÃ“N por dos motivos:
-//
-//   1. trg_validar_cierre rechaza el cierre con fruta de otro cliente salvo
-//      que la MISMA transacciÃ³n traiga app.confirmar_reasignacion = '1'.
-//      set_config(..., true) solo vive dentro de la transacciÃ³n: con un
-//      UPDATE suelto, ?confirmar=1 nunca llegaba a la BD y el cierre
-//      reventaba.
-//
-//   2. Si se cerrÃ³ con reasignaciÃ³n, la auditorÃ­a se guarda en la misma
-//      transacciÃ³n: o quedan las dos cosas o ninguna.
-const cerrarDespacho = async (
-    id_despacho,
-    { confirmarReasignacion = false, auditoria = null } = {}
-) => {
-    const client = await db.connect();
+// En la misma transacción viajan el usuario (auditoría), la confirmación de
+// reasignación (trg_validar_cierre) y el detalle de la reasignación.
+const cerrarDespacho = async (id_despacho, { confirmarReasignacion = false, auditoria = null, id_usuario = null } = {}) =>
+    enTransaccion({ id_usuario, motivo: "Cierre del despacho", confirmarReasignacion }, async (c) => {
+        const result = await c.query(`UPDATE despachos SET estado = 2 WHERE id_despacho = $1 RETURNING *`, [id_despacho]);
+        if (result.rows[0] && auditoria) {
+            await insertarAuditoria(c, { id_despacho, ...auditoria });
+        }
+        return result.rows[0];
+    });
 
-    try {
-        await client.query("BEGIN");
-
-        await client.query(
-            `SELECT set_config('app.confirmar_reasignacion', $1, true)`,
-            [confirmarReasignacion ? "1" : ""]
-        );
-
-        const result = await client.query(
-            `UPDATE despachos SET estado = 2 WHERE id_despacho = $1 RETURNING *`,
+// ----------------------------------------------------------------------------
+// Reabrir a borrador. Solo admin, siempre con motivo.
+// ----------------------------------------------------------------------------
+// El trigger registra "Estado: 2 -> 1" con el usuario y el motivo. La
+// inspección se conserva: la unidad no cambió por reabrir el documento.
+const reabrirDespacho = async (id_despacho, { id_usuario, motivo }) =>
+    enTransaccion({ id_usuario, motivo }, async (c) => {
+        const result = await c.query(
+            `UPDATE despachos SET estado = 1 WHERE id_despacho = $1 AND estado = 2 RETURNING *`,
             [id_despacho]
         );
-
-        if (result.rows[0] && auditoria) {
-            await insertarAuditoria(client, { id_despacho, ...auditoria });
-        }
-
-        await client.query("COMMIT");
         return result.rows[0];
-    } catch (error) {
-        await client.query("ROLLBACK");
-        throw error;
-    } finally {
-        client.release();
-    }
-};
+    });
 
-// Reabrir a borrador. Solo admin, y siempre con auditorÃ­a.
-// La inspecciÃ³n se conserva: la unidad no cambiÃ³ por reabrir el documento.
-const reabrirDespacho = async (id_despacho) => {
-    const result = await db.query(
-        `UPDATE despachos SET estado = 1 WHERE id_despacho = $1 RETURNING *`,
-        [id_despacho]
-    );
-    return result.rows[0];
-};
-
-// Eliminar el documento. Solo si estÃ¡ en borrador Y sin lÃ­neas: con lÃ­neas
-// hay que quitarlas primero para devolver la fruta a las cÃ¡maras.
+// Eliminar el documento. Solo borradores sin líneas.
 const deleteDespacho = async (id_despacho) => {
-    const result = await db.query(
-        `DELETE FROM despachos WHERE id_despacho = $1 RETURNING *`,
-        [id_despacho]
-    );
+    const result = await db.query(`DELETE FROM despachos WHERE id_despacho = $1 RETURNING *`, [id_despacho]);
     return result.rows[0];
 };
 
 // ----------------------------------------------------------------------------
-// PICKING â€” agregar lÃ­nea
+// PICKING — agregar línea (desde cámara)
 // ----------------------------------------------------------------------------
-// âš ï¸ Este INSERT dispara trg_despacho_detalle_movimiento (BEFORE INSERT),
-// que crea el movimiento tipo 3 y escribe su id en NEW.id_movimiento. Ese
-// movimiento, a su vez, dispara el trigger que descuenta la cÃ¡mara.
+// ⚠️ Dispara trg_despacho_detalle_movimiento: crea el movimiento tipo 3, que
+// descuenta la cámara.
 const agregarLinea = async ({
     id_despacho,
     id_produccion,
@@ -384,57 +303,31 @@ const agregarLinea = async ({
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
         RETURNING *
         `,
-        [
-            id_despacho,
-            id_produccion,
-            id_ocupacion_origen,
-            id_camara_origen,
-            id_bloque,
-            cantidad_tarimas,
-            cantidad_cajas,
-            temperatura,
-            observaciones
-        ]
+        [id_despacho, id_produccion, id_ocupacion_origen, id_camara_origen, id_bloque, cantidad_tarimas, cantidad_cajas, temperatura, observaciones]
     );
     return result.rows[0];
 };
 
 // ----------------------------------------------------------------------------
-// PICKING â€” quitar lÃ­nea
+// PICKING — quitar línea
 // ----------------------------------------------------------------------------
-// Llama a fn_quitar_linea_despacho. Desde la v2.5 la funciÃ³n ya no devuelve
-// la fruta por su cuenta: verifica que el despacho siga en borrador, borra
-// la lÃ­nea y borra el movimiento tipo 3. Ese borrado dispara
-// trg_revertir_movimiento, que devuelve la fruta a su ocupaciÃ³n de origen y
-// la reabre si se habÃ­a cerrado.
-//
-// AsÃ­ hay una sola vÃ­a de reversa: si la funciÃ³n tambiÃ©n devolviera la
-// fruta, la cÃ¡mara recuperarÃ­a el doble.
-//
-// âš ï¸ Devuelve TEXTO, no excepciÃ³n: 'OK: ...' o el motivo del rechazo. El
-// controller lo interpreta.
+// fn_quitar_linea_despacho: borra la línea y su movimiento; si es de cámara,
+// trg_revertir_movimiento devuelve la fruta. Una línea directa de finca no
+// tiene movimiento: solo se borra y vuelve a quedar pendiente.
+// ⚠️ Devuelve TEXTO ('OK: ...' o el motivo del rechazo).
 const quitarLinea = async (id_detalle) => {
-    const result = await db.query(
-        `SELECT fn_quitar_linea_despacho($1) AS resultado`,
-        [id_detalle]
-    );
+    const result = await db.query(`SELECT fn_quitar_linea_despacho($1) AS resultado`, [id_detalle]);
     return result.rows[0].resultado;
 };
 
 const getLineaById = async (id_detalle) => {
-    const result = await db.query(
-        `SELECT * FROM vw_despachos_detalle WHERE id_detalle = $1`,
-        [id_detalle]
-    );
+    const result = await db.query(`SELECT * FROM vw_despachos_detalle WHERE id_detalle = $1`, [id_detalle]);
     return result.rows[0];
 };
 
 // ----------------------------------------------------------------------------
-// Coherencia del picking contra el documento
+// Líneas cuyo cliente NO coincide con el del despacho
 // ----------------------------------------------------------------------------
-// LÃ­neas cuyo cliente NO coincide con el del despacho: subir al camiÃ³n de
-// Walmart fruta planeada para Chedraui. El CEDIS la rechaza en el andÃ©n o
-// se factura mal.
 const getLineasDeOtroCliente = async (id_despacho) => {
     const result = await db.query(
         `
@@ -447,9 +340,9 @@ const getLineasDeOtroCliente = async (id_despacho) => {
             cc_desp.cliente  AS cliente_despacho,
             cc_desp.cedis    AS cedis_despacho
         FROM despachos_detalle dd
-        JOIN despachos      d        ON d.id_despacho   = dd.id_despacho
-        JOIN cedis_cliente  cc_desp  ON cc_desp.id_cc   = d.id_cc
-        LEFT JOIN produccion p       ON p.id_produccion = dd.id_produccion
+        JOIN despachos d               ON d.id_despacho    = dd.id_despacho
+        JOIN cedis_cliente cc_desp     ON cc_desp.id_cc    = d.id_cc
+        LEFT JOIN produccion p         ON p.id_produccion  = dd.id_produccion
         LEFT JOIN cedis_cliente cc_linea ON cc_linea.id_cc = p.id_cc
         WHERE dd.id_despacho = $1
           AND p.id_cc IS NOT NULL
@@ -460,53 +353,37 @@ const getLineasDeOtroCliente = async (id_despacho) => {
     return result.rows;
 };
 
-// CÃ¡maras que aportaron fruta a este despacho. El controller la usa para
-// validar el alcance sobre un documento que ya tiene picking.
+// Cámaras que aportaron fruta (las líneas directas no tienen cámara).
 const getCamarasDelDespacho = async (id_despacho) => {
     const result = await db.query(
-        `
-        SELECT DISTINCT id_camara_origen
-        FROM despachos_detalle
-        WHERE id_despacho = $1 AND id_camara_origen IS NOT NULL
-        `,
+        `SELECT DISTINCT id_camara_origen FROM despachos_detalle
+         WHERE id_despacho = $1 AND id_camara_origen IS NOT NULL`,
         [id_despacho]
     );
     return result.rows.map((r) => Number(r.id_camara_origen));
 };
 
 // ----------------------------------------------------------------------------
-// AUDITORÃA
+// AUDITORÍA
 // ----------------------------------------------------------------------------
-// Un despacho cerrado no se elimina, pero sÃ­ admite corregir datos
-// administrativos. Cada correcciÃ³n exige motivo y queda registrada.
 const registrarAuditoria = async (datos) => insertarAuditoria(db, datos);
 
 const getAuditoria = async (id_despacho) => {
     const result = await db.query(
-        `
-        SELECT * FROM vw_despachos_auditoria
-        WHERE id_despacho = $1
-        ORDER BY fecha_hora DESC
-        `,
+        `SELECT * FROM vw_despachos_auditoria WHERE id_despacho = $1 ORDER BY fecha_hora DESC`,
         [id_despacho]
     );
     return result.rows;
 };
 
 // ----------------------------------------------------------------------------
-// Clientes con fruta disponible â€” dropdown del picking
+// Clientes con fruta en cámara (dropdown del picking y del asistente)
 // ----------------------------------------------------------------------------
-// âš ï¸ No se usa vw_clientes_con_inventario directo: esa vista agrega TODO el
-// inventario y ofrecerÃ­a clientes cuya fruta estÃ¡ en otra planta. Se
-// recalcula el agregado con el filtro de alcance aplicado.
 const getClientesConInventario = async (camaras = null) => {
     const result = await db.query(
         `
         SELECT
-            id_cc,
-            cliente,
-            cedis,
-            acronimo_cc,
+            id_cc, cliente, cedis, acronimo_cc,
             COUNT(*)                 AS procesos,
             SUM(tarimas_disponibles) AS tarimas_disponibles,
             SUM(cajas_disponibles)   AS cajas_disponibles,
@@ -525,19 +402,14 @@ const getClientesConInventario = async (camaras = null) => {
     return result.rows;
 };
 
-// Fruta disponible para armar el picking.
-// Criticidad y luego FEFO (v2.3): lo que estÃ¡ mÃ¡s cerca de incumplir su cita
-// aparece primero. El ORDER BY va explÃ­cito: el de la vista deja de estar
-// garantizado en cuanto se aplica el WHERE.
+// Fruta disponible para el picking: criticidad y luego FEFO.
 const getDisponibleParaPicking = async (id_cc, camaras = null) => {
     const result = await db.query(
         `
         SELECT * FROM vw_inventario_disponible
         WHERE ($1::INT IS NULL OR id_cc = $1)
           AND ($2::INT[] IS NULL OR id_camara = ANY($2))
-        ORDER BY nivel_criticidad ASC,
-                 fecha_empaque ASC NULLS LAST,
-                 id_ocupacion ASC
+        ORDER BY nivel_criticidad ASC, fecha_empaque ASC NULLS LAST, id_ocupacion ASC
         `,
         [id_cc, camaras]
     );
