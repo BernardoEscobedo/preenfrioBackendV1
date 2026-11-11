@@ -14,15 +14,17 @@ import camarasModel from "../models/camaras.model.js";
 //   2. ESCRITURA: validarCamaraEnAlcance("body") revisa el id_camara que
 //      llega en el cuerpo de la petición.
 //
-//   Sin la segunda, un operativo de Doña Nelly podría planear fruta en
-//   Fortaleza mandando ese id a mano con Postman. Filtrar solo la lectura
-//   esconde los datos pero no impide escribirlos.
-//
 // LA COHERENCIA FINCA ↔ PRODUCTOR SE VALIDA AQUÍ
 //   produccion guarda ambas FK por separado, y nada en la BD obliga a que
-//   el productor sea el dueño de esa finca. Si se desalinean, el código de
-//   lote mezcla el código de un productor con la finca de otro y la
-//   trazabilidad se rompe en silencio.
+//   el productor sea el dueño de esa finca.
+//
+// CAMBIO DE PREENFRÍO (PATCH /:id/camara)
+//   Cambia el PLAN, no la fruta que ya está en cámara:
+//     · Nada recibido      → se cambia libremente
+//     · Recepción parcial  → se cambia; aplica a lo que falta por llegar.
+//                            Lo ya recibido sigue en su cámara (si hay que
+//                            moverlo, es un movimiento de inventario)
+//     · Recibida completa  → no se cambia: ya no hay nada que planear
 // ============================================================================
 
 // GET /api/preenfrio/produccion?semana=38&estado=1&buscar=texto
@@ -72,10 +74,6 @@ const getProduccionById = async (req, res) => {
 
         // El alcance se valida DESPUÉS de traerla, para distinguir entre
         // "no existe" (404) y "existe pero no es de tu planta" (403).
-        // Mismo criterio que camaras.controller.js.
-        //
-        // Las producciones sin cámara (CEDA directo) quedan fuera del
-        // alcance limitado: esa fruta nunca toca un preenfrío.
         if (Array.isArray(req.camaras)) {
             if (
                 produccion.id_camara === null ||
@@ -95,16 +93,13 @@ const getProduccionById = async (req, res) => {
 };
 
 // GET /api/preenfrio/produccion/resumen?semana=38
-// Encabezado del dashboard de planeación. Respeta el alcance.
 const getResumenSemana = async (req, res) => {
     try {
         const { semana } = req.query;
-
         const resumen = await produccionModel.getResumenSemana(
             semana ? Number(semana) : null,
             req.camaras
         );
-
         res.status(200).json(resumen);
     } catch (error) {
         console.error("Error al obtener el resumen:", error);
@@ -115,16 +110,12 @@ const getResumenSemana = async (req, res) => {
 // ----------------------------------------------------------------------------
 // Validación compartida entre alta y edición
 // ----------------------------------------------------------------------------
-// Devuelve un objeto de error listo para responder, o null si todo cuadra.
-// Se extrae aquí porque las mismas tres reglas aplican en POST y en PUT.
 const validarCoherencia = async ({ id_finca, id_productor, id_camara }) => {
     // 1) La finca existe y está activa
     const finca = await fincasModel.getFincaById(id_finca);
-
     if (!finca) {
         return { status: 409, error: "La finca indicada no existe" };
     }
-
     if (finca.estado === 0) {
         return {
             status: 409,
@@ -133,8 +124,6 @@ const validarCoherencia = async ({ id_finca, id_productor, id_camara }) => {
     }
 
     // 2) El productor corresponde a esa finca
-    // Es la validación clave del módulo: si no cuadran, el código de lote
-    // mezcla el código de un productor con la finca de otro.
     if (Number(finca.id_productor) !== Number(id_productor)) {
         return {
             status: 409,
@@ -142,33 +131,33 @@ const validarCoherencia = async ({ id_finca, id_productor, id_camara }) => {
         };
     }
 
-    // 3) La cámara existe, está operativa y es de preenfrío
-    // NULL es válido: significa CEDA directo.
+    // 3) La cámara existe, está operativa y es de preenfrío (NULL = CEDA directo)
     if (id_camara !== null && id_camara !== undefined) {
-        const camara = await camarasModel.getCamaraById(id_camara);
-
-        if (!camara) {
-            return { status: 409, error: "La cámara indicada no existe" };
-        }
-
-        if (camara.estado === 0) {
-            return {
-                status: 409,
-                error: `La cámara "${camara.nombre_camara}" está fuera de servicio`
-            };
-        }
-
-        // La planeación solo asigna PREENFRÍO (tipo 1). La conservación es
-        // un destino posterior, al que la fruta llega por movimiento, no
-        // por plan.
-        if (Number(camara.tipo_camara) !== 1) {
-            return {
-                status: 409,
-                error: `"${camara.nombre_camara}" es una cámara de conservación. La planeación solo asigna cámaras de preenfrío.`
-            };
-        }
+        const problema = await validarCamaraPreenfrio(id_camara);
+        if (problema) return problema;
     }
 
+    return null;
+};
+
+/** La cámara existe, está activa y es de preenfrío. */
+const validarCamaraPreenfrio = async (id_camara) => {
+    const camara = await camarasModel.getCamaraById(id_camara);
+    if (!camara) {
+        return { status: 409, error: "La cámara indicada no existe" };
+    }
+    if (Number(camara.estado) === 0) {
+        return {
+            status: 409,
+            error: `La cámara "${camara.nombre_camara}" está fuera de servicio`
+        };
+    }
+    if (Number(camara.tipo_camara) !== 1) {
+        return {
+            status: 409,
+            error: `"${camara.nombre_camara}" no es de preenfrío. La planeación solo asigna cámaras de preenfrío.`
+        };
+    }
     return null;
 };
 
@@ -182,8 +171,6 @@ const createProduccion = async (req, res) => {
 
         const nueva = await produccionModel.createProduccion(req.body);
 
-        // Si el INSERT no devolvió fila, algún catálogo no existe: el
-        // SELECT interno no encontró la combinación finca/productor/SKU.
         if (!nueva) {
             return res.status(409).json({
                 error: "No se pudo generar el código de lote: revisa que la finca, el productor y el SKU existan"
@@ -191,17 +178,14 @@ const createProduccion = async (req, res) => {
         }
 
         const completa = await produccionModel.getProduccionById(nueva.id_produccion);
-
         res.status(201).json(completa);
     } catch (error) {
         console.error("Error al crear produccion:", error);
-
         if (error.code === "23503") {
             return res.status(409).json({
                 error: "Alguno de los catálogos indicados no existe (finca, productor, SKU, cliente o cámara)"
             });
         }
-
         res.status(500).json({
             error: "Error al crear la producción" +
                 (error.message ? `: ${error.message}` : "")
@@ -219,9 +203,6 @@ const updateProduccion = async (req, res) => {
             return res.status(404).json({ error: "Producción no encontrada" });
         }
 
-        // Alcance sobre la fila ACTUAL: no basta validar la cámara nueva,
-        // porque si no, alguien podría "jalarse" una producción ajena
-        // reasignándola a su propia cámara.
         if (Array.isArray(req.camaras)) {
             if (
                 existente.id_camara === null ||
@@ -244,14 +225,10 @@ const updateProduccion = async (req, res) => {
             return res.status(problema.status).json({ error: problema.error });
         }
 
-        // Editar los datos de origen de una producción que YA recibió fruta
-        // descuadra la trazabilidad: las ocupaciones y movimientos que ya
-        // existen apuntan al lote viejo. Se permite, pero se avisa.
         const dependencias = await produccionModel.getDependencias(id);
         const yaRecibio = Number(dependencias.recepciones) > 0;
 
         const actualizada = await produccionModel.updateProduccion(id, req.body);
-
         if (!actualizada) {
             return res.status(409).json({
                 error: "No se pudo recalcular el código de lote: revisa la finca, el productor y el SKU"
@@ -261,7 +238,6 @@ const updateProduccion = async (req, res) => {
         const completa = await produccionModel.getProduccionById(id);
 
         let aviso = null;
-
         if (yaRecibio && existente.codigo_lote !== completa.codigo_lote) {
             aviso = `Esta producción ya tiene ${dependencias.recepciones} recepción(es) registrada(s) y el código de lote cambió de "${existente.codigo_lote}" a "${completa.codigo_lote}". Verifica las etiquetas físicas de la fruta que ya está en cámara.`;
         }
@@ -269,21 +245,20 @@ const updateProduccion = async (req, res) => {
         res.status(200).json({ ...completa, aviso });
     } catch (error) {
         console.error("Error al actualizar produccion:", error);
-
         if (error.code === "23503") {
             return res.status(409).json({
                 error: "Alguno de los catálogos indicados no existe"
             });
         }
-
         res.status(500).json({ error: "Error al actualizar la producción" });
     }
 };
 
+// ----------------------------------------------------------------------------
 // PATCH /api/preenfrio/produccion/:id/camara
-// Reasignación de cámara: la operación más frecuente del planeador cuando
-// un preenfrío se satura. Va aparte del PUT para no obligar a reenviar las
-// quince columnas por cambiar una.
+// ----------------------------------------------------------------------------
+// Cambiar el preenfrío asignado (o marcar CEDA directo con id_camara null).
+// Cambia el plan: lo que ya llegó sigue en la cámara donde se recibió.
 const reasignarCamara = async (req, res) => {
     try {
         const { id } = req.params;
@@ -307,62 +282,58 @@ const reasignarCamara = async (req, res) => {
             }
         }
 
-        if (existente.estado === 0) {
+        if (Number(existente.estado) === 0) {
+            return res.status(409).json({ error: "La producción está cancelada" });
+        }
+
+        // Ya llegó todo: no queda nada que planear
+        if (Number(existente.estado) === 3) {
             return res.status(409).json({
-                error: "La producción está cancelada"
+                error: `El lote ${existente.codigo_lote} ya se recibió completo en "${existente.nombre_camara ?? "su cámara"}". Para moverlo usa Movimientos.`
             });
         }
 
-        // Mover de cámara fruta que YA entró no reubica nada físicamente:
-        // las ocupaciones siguen en la cámara original. Se bloquea porque
-        // el resultado sería un plan que miente sobre dónde está la fruta.
-        const dependencias = await produccionModel.getDependencias(id);
-
-        if (Number(dependencias.recepciones) > 0) {
+        const actual = existente.id_camara === null ? null : Number(existente.id_camara);
+        const nueva = id_camara === null || id_camara === undefined ? null : Number(id_camara);
+        if (actual === nueva) {
             return res.status(409).json({
-                error: `No se puede reasignar: la producción ya tiene ${dependencias.recepciones} recepción(es) y su fruta está físicamente en "${existente.nombre_camara}". Para moverla usa un movimiento de inventario.`
+                error: nueva === null ? "La producción ya está como CEDA directo" : `El lote ya está asignado a "${existente.nombre_camara}"`
             });
         }
 
-        // Validaciones de la cámara destino (existe, operativa, preenfrío)
-        if (id_camara !== null) {
-            const camara = await camarasModel.getCamaraById(id_camara);
-
-            if (!camara) {
-                return res.status(409).json({ error: "La cámara indicada no existe" });
-            }
-
-            if (camara.estado === 0) {
-                return res.status(409).json({
-                    error: `La cámara "${camara.nombre_camara}" está fuera de servicio`
-                });
-            }
-
-            if (Number(camara.tipo_camara) !== 1) {
-                return res.status(409).json({
-                    error: `"${camara.nombre_camara}" es de conservación. La planeación solo asigna preenfrío.`
-                });
+        if (nueva !== null) {
+            const problema = await validarCamaraPreenfrio(nueva);
+            if (problema) {
+                return res.status(problema.status).json({ error: problema.error });
             }
         }
 
-        await produccionModel.reasignarCamara(id, id_camara);
+        await produccionModel.reasignarCamara(id, nueva);
         const completa = await produccionModel.getProduccionById(id);
 
+        // Recepción parcial: lo recibido se queda donde está
+        const avisos = [];
+        const recibidas = Number(existente.tarimas_recibidas ?? 0);
+        const cajasRecibidas = Number(existente.cajas_recibidas ?? 0);
+        if (Number(existente.estado) === 2 || cajasRecibidas > 0) {
+            avisos.push(
+                `Ya se habían recibido ${recibidas} tarima(s) y ${cajasRecibidas} cajas en "${existente.nombre_camara}": esa fruta se queda ahí. El cambio aplica a lo que falta por llegar.`
+            );
+        }
+
+        const destino = nueva === null ? "CEDA directo (sin preenfrío)" : `"${completa.nombre_camara}"`;
         res.status(200).json({
-            mensaje: id_camara === null
-                ? "Producción marcada como CEDA directo: no pasará por preenfrío"
-                : `Producción reasignada a "${completa.nombre_camara}"`,
-            produccion: completa
+            mensaje: `Lote ${completa.codigo_lote}: ${existente.nombre_camara ?? "sin preenfrío"} → ${destino}`,
+            produccion: completa,
+            avisos
         });
     } catch (error) {
         console.error("Error al reasignar la camara:", error);
-        res.status(500).json({ error: "Error al reasignar la cámara" });
+        res.status(500).json({ error: "Error al cambiar el preenfrío" });
     }
 };
 
 // DELETE /api/preenfrio/produccion/:id
-// Cancelación (estado = 0). No se borra la fila: si ya hubo recepciones,
-// sus ocupaciones y movimientos siguen apuntando aquí.
 const cancelarProduccion = async (req, res) => {
     try {
         const { id } = req.params;
@@ -391,8 +362,6 @@ const cancelarProduccion = async (req, res) => {
 
         const dependencias = await produccionModel.getDependencias(id);
 
-        // Cancelar algo que ya se despachó dejaría un documento de salida
-        // apuntando a una línea de plan que dice "no existió".
         if (Number(dependencias.lineas_despacho) > 0) {
             return res.status(409).json({
                 error: `No se puede cancelar: la producción ya tiene ${dependencias.lineas_despacho} línea(s) de despacho. Esa fruta ya salió.`
@@ -415,8 +384,6 @@ const cancelarProduccion = async (req, res) => {
 };
 
 // PATCH /api/preenfrio/produccion/:id/reactivar
-// El estado no vuelve a 1 por defecto: se recalcula según lo que se haya
-// recibido mientras estuvo cancelada.
 const reactivarProduccion = async (req, res) => {
     try {
         const { id } = req.params;

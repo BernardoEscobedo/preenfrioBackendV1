@@ -1,10 +1,15 @@
 import { db } from "../database/connection.database.js";
 
 // ============================================================================
-// DESPACHO POR TARIMA DE BLOQUE
+// DESPACHO POR TARIMA DE BLOQUE Y DIRECTO DE FINCA
 // ============================================================================
-// El despacho sale por TARIMA FÍSICA armada en un bloque: completa, media o
-// mixta (varios lotes). Nunca por bloque completo ni por cajas sueltas.
+// Dos orígenes de fruta para el asistente de despacho:
+//
+//   · TARIMA de bloque (origen 1): la tarima física armada en una cámara,
+//     completa, media o mixta. Nunca por bloque completo ni cajas sueltas.
+//   · DIRECTO de finca (origen 2): producción sin preenfrío asignado (CEDA).
+//     Nunca entra a cámara; se despacha por cajas contra lo planeado y se
+//     puede repartir en varios camiones.
 //
 // Las consultas de escritura reciben el CLIENTE de la transacción del
 // despacho completo.
@@ -108,6 +113,39 @@ const getSinBloque = async (id_cc, camaras = null) =>
     )).rows[0];
 
 // ----------------------------------------------------------------------------
+// Directo de finca (sin preenfrío)
+// ----------------------------------------------------------------------------
+// Producción sin preenfrío con cajas pendientes de despachar. Por defecto
+// solo la del cliente; con "todos", la de cualquier cliente.
+const getDirectoDisponible = async (id_cc, todos) =>
+    (await db.query(
+        `
+        SELECT *, (id_cc IS DISTINCT FROM $1) AS de_otro_cliente
+        FROM vw_produccion_directa
+        WHERE cajas_pendientes > 0
+          AND ($2::BOOLEAN OR id_cc = $1)
+        ORDER BY (id_cc IS DISTINCT FROM $1), fecha_empaque, codigo_lote
+        `,
+        [id_cc, todos]
+    )).rows;
+
+// Destinos que tienen fruta directa pendiente (para el paso 1 del asistente)
+const getClientesDirecto = async () =>
+    (await db.query(
+        `
+        SELECT id_cc, cliente, cedis, acronimo_cc,
+               COUNT(*)::INT              AS procesos,
+               SUM(tarimas_pendientes)::INT AS tarimas_disponibles,
+               SUM(cajas_pendientes)::INT   AS cajas_disponibles,
+               MIN(fecha_entrega)         AS fecha_entrega_proxima
+        FROM vw_produccion_directa
+        WHERE cajas_pendientes > 0 AND id_cc IS NOT NULL
+        GROUP BY id_cc, cliente, cedis, acronimo_cc
+        ORDER BY MIN(fecha_entrega) NULLS LAST, cliente, cedis
+        `
+    )).rows;
+
+// ----------------------------------------------------------------------------
 // Dentro de la transacción
 // ----------------------------------------------------------------------------
 
@@ -157,8 +195,37 @@ const getOcupacionesLote = async (c, id_camara, id_produccion) =>
         [id_camara, id_produccion]
     )).rows;
 
+// Producción directa elegida, bloqueada, con lo pendiente
+const bloquearDirectas = async (c, ids) =>
+    (await c.query(
+        `
+        SELECT p.id_produccion, p.codigo_lote, p.id_camara, p.estado, p.id_cc,
+               cc.cliente, cc.cedis,
+               p.cajas_procesadas::INT AS cajas_planeadas,
+               COALESCE((SELECT SUM(dd.cantidad_cajas) FROM despachos_detalle dd
+                          WHERE dd.id_produccion = p.id_produccion AND dd.origen = 2), 0)::INT AS cajas_despachadas
+        FROM produccion p
+        LEFT JOIN cedis_cliente cc ON cc.id_cc = p.id_cc
+        WHERE p.id_produccion = ANY($1::INT[])
+        ORDER BY p.id_produccion
+        FOR UPDATE OF p
+        `,
+        [ids]
+    )).rows;
+
+// Línea directa: sin montón ni cámara. El trigger valida lo pendiente.
+const agregarLineaDirecta = async (c, l) =>
+    (await c.query(
+        `INSERT INTO despachos_detalle (
+            id_despacho, id_produccion, id_ocupacion_origen, id_camara_origen,
+            cantidad_tarimas, cantidad_cajas, origen
+         ) VALUES ($1, $2, NULL, NULL, $3, $4, 2) RETURNING id_detalle`,
+        [l.id_despacho, l.id_produccion, l.cantidad_tarimas, l.cantidad_cajas]
+    )).rows[0];
+
 // Las tarimas salen del bloque con el despacho
 const retirarTarimas = async (c, ids, id_despacho) => {
+    if (!ids.length) return;
     await c.query(
         `UPDATE bloques_tarimas
          SET estado = 0, id_despacho = $2,
@@ -169,20 +236,26 @@ const retirarTarimas = async (c, ids, id_despacho) => {
 };
 
 // Bloques que se quedaron sin tarimas: desarmados
-const cerrarBloquesVacios = async (c, ids_bloque) =>
-    (await c.query(
+const cerrarBloquesVacios = async (c, ids_bloque) => {
+    if (!ids_bloque.length) return [];
+    return (await c.query(
         `UPDATE bloques_fruta b SET estado = 0
          WHERE b.id_bloque = ANY($1::INT[]) AND b.estado = 1
            AND NOT EXISTS (SELECT 1 FROM bloques_tarimas t WHERE t.id_bloque = b.id_bloque AND t.estado = 1)
          RETURNING codigo_bloque`,
         [ids_bloque]
     )).rows.map((r) => r.codigo_bloque);
+};
 
 const despachoTarimasModel = {
     getTarimasDisponibles,
     getSinBloque,
+    getDirectoDisponible,
+    getClientesDirecto,
     bloquearTarimas,
     getOcupacionesLote,
+    bloquearDirectas,
+    agregarLineaDirecta,
     retirarTarimas,
     cerrarBloquesVacios
 };

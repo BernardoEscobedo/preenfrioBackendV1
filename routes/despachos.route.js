@@ -28,20 +28,19 @@ const router = Router();
 // reabrir/eliminar = admin
 // ============================================================================
 // ---- DESPACHO EN UN PASO (asistente) ----
-//   GET  /tarimas    bloques con sus tarimas para elegir cuáles suben
-//   POST /completo   registra y CIERRA en una sola transacción. La fruta
-//                    sale por TARIMA de bloque, entera (completa, media o
-//                    mixta), y la tarima sale de su bloque.
+//   GET  /clientes-directo  destinos con fruta directa de finca pendiente
+//   GET  /tarimas           tarimas de bloque + fruta directa del destino
+//   POST /completo          registra y CIERRA en una sola transacción.
+//                           Tarimas de cámara (enteras) y/o fruta directa
+//                           de finca (por cajas, sin preenfrío).
 //
 // ---- LA CADENA DE TRIGGERS ----
-//   Agregar línea  → trg_despacho_detalle_movimiento (BEFORE INSERT)
-//                    genera el movimiento tipo 3
-//                  → trg_sync_ocupacion_movimiento descuenta la cámara
-//                  → trg_cerrar_tarimas_sin_cajas cierra tarimas sobrantes
-//                  → trg_recalcular_totales_despacho actualiza los totales
-//
-//   Quitar línea   → fn_quitar_linea_despacho borra la línea y su
-//                    movimiento; trg_revertir_movimiento devuelve la fruta
+//   Línea de cámara → trg_despacho_detalle_movimiento genera el movimiento
+//                     tipo 3 → trg_sync_ocupacion_movimiento descuenta la
+//                     cámara → trg_cerrar_tarimas_sin_cajas cierra tarimas
+//                     sobrantes → trg_recalcular_totales_despacho
+//   Línea directa   → trg_despacho_detalle_movimiento valida lo pendiente y
+//                     NO genera movimiento (la fruta nunca entró a cámara)
 //
 // ---- CIERRE ----
 //   trg_validar_cierre y trg_validar_cierre_full: sin líneas, inspección
@@ -54,7 +53,10 @@ const router = Router();
 
 router.get("/clientes-disponibles", verifyToken, verifyOperativo, cargarAlcance, despachosController.getClientesDisponibles);
 
-// Tarimas de bloque para el asistente.   ?id_cc=3   ?todos=1
+// Destinos con fruta directa de finca pendiente
+router.get("/clientes-directo", verifyToken, verifyOperativo, cargarAlcance, despachoCompletoController.getClientesDirecto);
+
+// Tarimas de bloque y fruta directa para el asistente.   ?id_cc=3   ?todos=1
 router.get("/tarimas", verifyToken, verifyOperativo, cargarAlcance, despachoCompletoController.getTarimas);
 
 // Listado. Lee vw_despachos.

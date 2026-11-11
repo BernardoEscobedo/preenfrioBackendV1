@@ -12,22 +12,26 @@ import t from "../models/despachoTarimas.model.js";
 //   2. el servicio de transporte (se reutiliza si ya existe la combinación)
 //   3. el documento en borrador (folio de la secuencia)
 //   4. la inspección de cada caja (todas aprobadas o no se carga)
-//   5. las TARIMAS elegidas → líneas de picking por lote; los triggers
-//      descuentan las cámaras
+//   5. la fruta:
+//        · TARIMAS de bloque → líneas por lote desde sus montones; los
+//          triggers descuentan las cámaras
+//        · DIRECTO de finca  → líneas sin cámara (origen 2); no hay
+//          inventario que descontar, el trigger valida lo pendiente
 //   6. las tarimas salen de su bloque (y el bloque vacío se desarma)
 //   7. el cierre (trg_validar_cierre y trg_validar_cierre_full)
 //
+// Un mismo camión puede llevar tarimas de cámara y fruta directa.
+//
 // SALE POR TARIMA FÍSICA DE BLOQUE
-//   Completa, media o mixta: sube la tarima entera con lo que lleva. No se
-//   sacan cajas sueltas ni bloques completos.
-//
-//   Por lote se descuentan sus cajas exactas. Cada tarima cuenta como 1 y se
-//   le carga al lote que más cajas lleva en ella; los demás lotes de una
-//   tarima mixta salen solo con cajas. Así el despacho dice cuántas tarimas
-//   salieron de verdad.
-//
+//   Completa, media o mixta: sube la tarima entera con lo que lleva. Cada
+//   tarima cuenta como 1 y se le carga al lote que más cajas lleva en ella.
 //   Si un montón se queda en 0 cajas, trg_cerrar_tarimas_sin_cajas cierra
-//   sus tarimas sobrantes (no quedan tarimas fantasma).
+//   sus tarimas sobrantes.
+//
+// DIRECTO DE FINCA
+//   Producción sin preenfrío asignado (CEDA). Se despacha por cajas contra
+//   lo planeado y se puede repartir en varios camiones; nunca más de lo
+//   pendiente. Granel puede ir con 0 tarimas.
 //
 // ⚠️ CONTEXTO DE AUDITORÍA
 //   fn_auditar_inocuidad_cierre_despacho EXIGE app.id_usuario en la
@@ -91,7 +95,7 @@ const resolverCaja = async (c, cj, idLinea, n) => {
 // ----------------------------------------------------------------------------
 // GET /api/preenfrio/despachos/tarimas?id_cc=3&todos=1
 // ----------------------------------------------------------------------------
-// Bloques con sus tarimas, para elegir cuáles suben al camión.
+// Bloques con sus tarimas y la fruta directa pendiente del destino.
 const getTarimas = async (req, res) => {
     try {
         const idCc = Number(req.query.id_cc);
@@ -100,7 +104,12 @@ const getTarimas = async (req, res) => {
         }
         const todos = req.query.todos === "1" || req.query.todos === "true";
 
-        const filas = await t.getTarimasDisponibles(idCc, todos, req.camaras);
+        const [filas, sinBloque, directo] = await Promise.all([
+            t.getTarimasDisponibles(idCc, todos, req.camaras),
+            t.getSinBloque(idCc, req.camaras),
+            t.getDirectoDisponible(idCc, todos)
+        ]);
+
         const bloques = new Map();
         for (const f of filas) {
             const lotes = f.lotes ?? [];
@@ -126,11 +135,21 @@ const getTarimas = async (req, res) => {
             bloques.set(f.id_bloque, b);
         }
 
-        const sinBloque = await t.getSinBloque(idCc, req.camaras);
-        res.status(200).json({ bloques: [...bloques.values()], sin_bloque: sinBloque });
+        res.status(200).json({ bloques: [...bloques.values()], sin_bloque: sinBloque, directo });
     } catch (error) {
         console.error("Error al obtener las tarimas:", error);
-        res.status(500).json({ error: "Error al obtener las tarimas disponibles" });
+        res.status(500).json({ error: "Error al obtener la fruta disponible" });
+    }
+};
+
+// GET /api/preenfrio/despachos/clientes-directo
+// Destinos con fruta directa pendiente: se suman a los de cámara en el paso 1.
+const getClientesDirecto = async (req, res) => {
+    try {
+        res.status(200).json(await t.getClientesDirecto());
+    } catch (error) {
+        console.error("Error al obtener los destinos directos:", error);
+        res.status(500).json({ error: "Error al obtener los destinos con fruta directa" });
     }
 };
 
@@ -223,11 +242,12 @@ const crearDespachoCompleto = async (req, res) => {
         if (!cedis) falla("El cliente/CEDIS indicado no existe");
         if (Number(cedis.estado) !== 1) falla(`El destino ${cedis.acronimo} está dado de baja`);
 
-        // ---- Tarimas (antes que nada: si no están, no se da de alta nada) ----
-        const tarimas = await t.bloquearTarimas(client, d.id_tarimas);
+        const deOtroCliente = [];
+
+        // ---- Tarimas de cámara (antes que nada: si no están, no se da de alta nada) ----
+        const tarimas = d.id_tarimas.length ? await t.bloquearTarimas(client, d.id_tarimas) : [];
         if (tarimas.length !== d.id_tarimas.length) falla("Alguna tarima ya no existe: actualiza la lista");
 
-        const deOtroCliente = [];
         for (const ta of tarimas) {
             const nombre = `tarima ${ta.posicion} del bloque ${ta.codigo_bloque}`;
             if (Number(ta.estado) !== 1 || Number(ta.estado_bloque) !== 1) falla(`La ${nombre} ya salió o su bloque está desarmado: actualiza la lista`);
@@ -239,11 +259,31 @@ const crearDespachoCompleto = async (req, res) => {
             }
         }
 
+        const lineasPicking = await armarLineas(client, tarimas);
+
+        // ---- Fruta directa de finca ----
+        const directas = d.lineas_directas.length
+            ? await t.bloquearDirectas(client, d.lineas_directas.map((l) => l.id_produccion))
+            : [];
+        const directaPorId = new Map(directas.map((p) => [Number(p.id_produccion), p]));
+
+        for (const l of d.lineas_directas) {
+            const p = directaPorId.get(l.id_produccion);
+            if (!p) falla(`La producción #${l.id_produccion} ya no existe: actualiza la lista`);
+            if (Number(p.estado) === 0) falla(`El lote ${p.codigo_lote} está cancelado`);
+            if (p.id_camara !== null)
+                falla(`El lote ${p.codigo_lote} tiene preenfrío asignado: sale por sus tarimas. Si va directo, cámbialo a "Sin preenfrío" en Producción.`);
+            const pendiente = Number(p.cajas_planeadas) - Number(p.cajas_despachadas);
+            if (l.cantidad_cajas > pendiente)
+                falla(`Del lote ${p.codigo_lote} solo quedan ${Math.max(pendiente, 0)} cajas por despachar`);
+            if (p.id_cc && Number(p.id_cc) !== d.id_cc) {
+                deOtroCliente.push({ codigo_lote: p.codigo_lote, cliente: p.cliente, cedis: p.cedis, tarima: "directo de finca" });
+            }
+        }
+
         if (deOtroCliente.length && !d.confirmar_reasignacion) {
             falla(`Llevas fruta planeada para otro cliente (${deOtroCliente.length} lote(s)). Confirma la reasignación para despacharla.`);
         }
-
-        const lineasPicking = await armarLineas(client, tarimas);
 
         // ---- Línea y piezas ----
         const tr = d.transporte;
@@ -283,14 +323,14 @@ const crearDespachoCompleto = async (req, res) => {
         // ---- Documento ----
         const despacho = await m.crearDespacho(client, { ...d, id_transporte: transporte.id_transporte });
 
-        // ---- Inspección de las cajas ----
+        // ---- Inspección de las cajas (también para la fruta directa) ----
         await m.registrarInspeccion(client, despacho.id_despacho, {
             caja1: d.inspeccion[0],
             caja2: tr.tipo_unidad === 2 ? d.inspeccion[1] : null,
             id_usuario: req.id_usuario
         });
 
-        // ---- Picking (los triggers descuentan las cámaras) ----
+        // ---- Picking de cámara (los triggers descuentan las cámaras) ----
         for (const l of lineasPicking) {
             await m.agregarLinea(client, {
                 id_despacho: despacho.id_despacho,
@@ -299,6 +339,16 @@ const crearDespachoCompleto = async (req, res) => {
                 id_camara_origen: l.id_camara,
                 cantidad_tarimas: l.tarimas,
                 cantidad_cajas: l.cajas
+            });
+        }
+
+        // ---- Líneas directas (sin cámara) ----
+        for (const l of d.lineas_directas) {
+            await t.agregarLineaDirecta(client, {
+                id_despacho: despacho.id_despacho,
+                id_produccion: l.id_produccion,
+                cantidad_tarimas: l.cantidad_tarimas,
+                cantidad_cajas: l.cantidad_cajas
             });
         }
 
@@ -326,6 +376,10 @@ const crearDespachoCompleto = async (req, res) => {
         const avisos = [];
         if (altas.length) avisos.push(`Se dieron de alta: ${altas.join(", ")}.`);
         if (desarmados.length) avisos.push(`Bloque(s) ${desarmados.join(", ")} quedaron vacíos y se desarmaron.`);
+        if (d.lineas_directas.length) {
+            const cj = d.lineas_directas.reduce((s, l) => s + l.cantidad_cajas, 0);
+            avisos.push(`${d.lineas_directas.length} lote(s) directo de finca: ${cj} cajas.`);
+        }
 
         res.status(201).json({
             mensaje: `Despacho ${completo.folio_despacho} confirmado: ${completo.cantidad_tarimas} tarimas y ${completo.cantidad_cajas} cajas salieron a ${completo.cliente} · ${completo.cedis}`,
@@ -349,4 +403,4 @@ const crearDespachoCompleto = async (req, res) => {
     }
 };
 
-export const despachoCompletoController = { getTarimas, crearDespachoCompleto };
+export const despachoCompletoController = { getTarimas, getClientesDirecto, crearDespachoCompleto };

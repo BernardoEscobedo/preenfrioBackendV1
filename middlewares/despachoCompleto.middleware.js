@@ -4,13 +4,16 @@ import { aFechaISO, esFechaFutura } from "../utils/fechas.js";
 // VALIDACIONES · DESPACHO EN UN PASO
 // ============================================================================
 // Forma del body y normalización. Lo que exige la BD (tarimas disponibles,
-// stock, duplicados) lo valida el controller dentro de la transacción.
+// stock, lo pendiente de la fruta directa, duplicados) lo valida el
+// controller dentro de la transacción.
 //
 // body:
 // {
 //   id_cc, fecha_despacho, hora_salida, orden_venta?, cita?, fecha_cita?,
 //   temperatura_salida?, observaciones?, confirmar_reasignacion?,
-//   id_tarimas: [id_tarima, ...]        tarimas de bloque que suben
+//   id_tarimas?:     [id_tarima, ...]                         tarimas de cámara
+//   lineas_directas?: [{ id_produccion, cantidad_cajas, cantidad_tarimas }]
+//                                                             directo de finca
 //   transporte: {
 //     id_linea_fletera,
 //     operador:     { id } | { nuevo: { nombre, celular } },
@@ -21,11 +24,13 @@ import { aFechaISO, esFechaFutura } from "../utils/fechas.js";
 //   inspeccion: [{ inocuidad: 1, observaciones? }]   una por caja
 // }
 //
-// La fruta sale por TARIMA de bloque, entera (completa, media o mixta).
+// Al menos una tarima o una línea directa. La tarima sale entera; la fruta
+// directa sale por cajas (granel puede ir con 0 tarimas).
 // ============================================================================
 
 const HORA = /^([01]\d|2[0-3]):([0-5]\d)(:([0-5]\d))?$/;
 const MAX_TARIMAS = 60;
+const MAX_DIRECTAS = 60;
 const entero = (v) => Number.isInteger(Number(v)) && Number(v) > 0;
 const texto = (v) => (v === undefined || v === null ? "" : String(v).trim());
 const placa = (v) => texto(v).toUpperCase().replace(/[^A-Z0-9]/g, "");
@@ -100,11 +105,32 @@ export const validarDespachoCompleto = (req, res, next) => {
     if (texto(b.cita).length > 50) return error(res, "La cita no puede exceder 50 caracteres");
     if (texto(b.observaciones).length > 250) return error(res, "Las observaciones no pueden exceder 250 caracteres");
 
-    // ---- Tarimas ----
-    if (!Array.isArray(b.id_tarimas) || b.id_tarimas.length === 0) return error(res, "Elige al menos una tarima");
-    const tarimas = [...new Set(b.id_tarimas.map(Number))];
+    // ---- Tarimas de cámara ----
+    if (b.id_tarimas !== undefined && !Array.isArray(b.id_tarimas)) return error(res, "Tarimas inválidas");
+    const tarimas = [...new Set((b.id_tarimas ?? []).map(Number))];
     if (tarimas.some((x) => !Number.isInteger(x) || x <= 0)) return error(res, "Tarimas inválidas");
     if (tarimas.length > MAX_TARIMAS) return error(res, `Máximo ${MAX_TARIMAS} tarimas por despacho`);
+
+    // ---- Fruta directa de finca ----
+    if (b.lineas_directas !== undefined && !Array.isArray(b.lineas_directas)) return error(res, "Fruta directa inválida");
+    const directas = [];
+    const vistas = new Set();
+    for (const [i, l] of (b.lineas_directas ?? []).entries()) {
+        if (!l || !entero(l.id_produccion)) return error(res, `Directo ${i + 1}: producción inválida`);
+        const id = Number(l.id_produccion);
+        if (vistas.has(id)) return error(res, `Directo ${i + 1}: viene repetida`);
+        vistas.add(id);
+        const caj = Number(l.cantidad_cajas);
+        const tar = Number(l.cantidad_tarimas ?? 0);
+        if (!Number.isInteger(caj) || caj <= 0) return error(res, `Directo ${i + 1}: las cajas deben ser un entero mayor a 0`);
+        if (!Number.isInteger(tar) || tar < 0) return error(res, `Directo ${i + 1}: las tarimas deben ser un entero (0 si es granel)`);
+        if (tar > caj) return error(res, `Directo ${i + 1}: ${tar} tarimas con ${caj} cajas no es posible`);
+        directas.push({ id_produccion: id, cantidad_cajas: caj, cantidad_tarimas: tar });
+    }
+    if (directas.length > MAX_DIRECTAS) return error(res, `Máximo ${MAX_DIRECTAS} lotes directos por despacho`);
+
+    if (tarimas.length === 0 && directas.length === 0)
+        return error(res, "Elige al menos una tarima de cámara o fruta directa de finca");
 
     // ---- Transporte ----
     const t = b.transporte;
@@ -156,6 +182,7 @@ export const validarDespachoCompleto = (req, res, next) => {
         observaciones: texto(b.observaciones) || null,
         confirmar_reasignacion: b.confirmar_reasignacion === true,
         id_tarimas: tarimas,
+        lineas_directas: directas,
         transporte: {
             id_linea_fletera: Number(t.id_linea_fletera),
             operador,
