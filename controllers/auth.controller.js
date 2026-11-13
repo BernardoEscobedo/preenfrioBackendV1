@@ -56,7 +56,7 @@ const login = async (req, res) => {
                 nombre_empleado: encontrado.nombre_empleado,
                 camaras,
                 // Distingue quién ve todas las plantas y quién solo la suya
-                alcance_total: [1, 2].includes(Number(encontrado.id_role))
+                alcance_total: [1, 2, 8, 9].includes(Number(encontrado.id_role))
             }
         });
     } catch (error) {
@@ -77,7 +77,7 @@ const getPerfil = async (req, res) => {
         res.status(200).json({
             ...perfil,
             role: perfil.id_role,
-            alcance_total: [1, 2].includes(Number(perfil.id_role))
+            alcance_total: [1, 2, 8, 9].includes(Number(perfil.id_role))
         });
     } catch (error) {
         console.error("Error al obtener el perfil:", error);

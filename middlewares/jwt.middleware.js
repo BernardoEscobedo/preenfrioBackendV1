@@ -5,44 +5,34 @@ import { db } from "../database/connection.database.js";
 dotenv.config();
 
 // ============================================================================
-// AUTENTICACIÓN Y PERMISOS POR ROL
+// AUTENTICACIÓN Y PERMISOS POR ROL (v2: nivel + capacidades)
 // ============================================================================
-// JERARQUÍA INCLUSIVA
-//   1 Admin  ⊂  2 Coordinador  ⊂  3 Supervisor  ⊂  4 Operativo
+// JERARQUÍA INCLUSIVA POR NIVEL
+//   nivel 1 Admin ⊂ 2 Coordinador ⊂ 3 Supervisor ⊂ 4 Operativo
 //
-//   "Inclusiva" significa que quien puede más, puede menos: si una ruta
-//   exige verifyOperativo, también entran supervisor, coordinador y admin.
-//   Por eso cada guard compara con <= en vez de ==.
+//   Los guards comparan el NIVEL del rol, no su id. Así los roles nuevos
+//   (coordinadores de transporte, gerente, analista) entran con nivel 2 sin
+//   romper ninguna ruta existente.
+//
+// CAPACIDADES (columnas de la tabla roles)
+//   alcance_total  ve todas las cámaras (cargarAlcance)
+//   solo_lectura   la petición que no sea GET se rechaza AQUÍ, para todo el
+//                  sistema: el analista ve todo y no puede cambiar nada
+//   region         Chiapas / Colima / Tabasco (NULL = todas)
+//   tarifas        NULL · 'ver' · 'capturar' · 'autorizar'
 //
 // QUÉ DEJA EN req
-//   req.id_usuario   → para saber quién registró cada movimiento
-//   req.id_role      → para los guards y para el alcance por cámara
-//   req.usuario      → el payload completo, por si hace falta algo más
+//   req.id_usuario  quién registró cada movimiento
+//   req.id_role     id del rol (esAdmin sigue siendo id_role === 1)
+//   req.nivel       jerarquía para los guards
+//   req.rol         { clave, nivel, alcance_total, solo_lectura, region, tarifas }
+//   req.usuario     payload completo
 //
-//   cargarAlcance (alcance.middleware.js) depende de estos dos primeros.
-//   Si se cambian de nombre, hay que ajustarlo allá también.
-//
-// ────────────────────────────────────────────────────────────────────────
-// CORRECCIÓN DE SEGURIDAD · LA SESIÓN SE VALIDA CONTRA LA BD
-// ────────────────────────────────────────────────────────────────────────
-//   Antes verifyToken solo revisaba la firma del token. Como el token dura
-//   12 horas, eso tenía dos consecuencias:
-//
-//     · Una cuenta DESHABILITADA seguía entrando hasta que vencía su token.
-//       Si era admin o coordinador, con acceso total: cargarAlcance les da
-//       camaras = null sin consultar nada. Un admin dado de baja podía
-//       incluso crear otra cuenta de admin, y esa sí sobrevivía a la baja.
-//
-//     · BAJAR DE ROL a alguien no surtía efecto hasta que vencía el token,
-//       porque el rol viajaba dentro del token.
-//
-//   Ahora cada petición consulta estado e id_role por llave primaria. Es la
-//   consulta más barata posible y cierra los dos huecos: la baja y el cambio
-//   de rol surten efecto en la siguiente petición.
-//
-//   El rol que manda es el de la BD, no el del token.
+// LA SESIÓN SE VALIDA CONTRA LA BD EN CADA PETICIÓN
+//   Una baja o un cambio de rol surten efecto en la siguiente petición.
 // ============================================================================
 
+/** Niveles. Se conserva el nombre ROLES por compatibilidad con el código. */
 export const ROLES = {
     ADMIN: 1,
     COORDINADOR: 2,
@@ -50,101 +40,101 @@ export const ROLES = {
     OPERATIVO: 4
 };
 
+/** Respaldo si la BD aún no tiene la columna nivel (antes de la migración). */
+const NIVEL_POR_ID = { 1: 1, 2: 2, 3: 3, 4: 4, 5: 2, 6: 2, 7: 2, 8: 2, 9: 2 };
+
+/** Peticiones que un rol de solo lectura sí puede hacer aunque no sean GET. */
+const PERMITIDAS_SOLO_LECTURA = [/\/auth\/logout$/, /\/auth\/cambiar-password$/, /\/packing\//];
+
+let columnasRol = null;
+const consultaCuenta = async () => {
+    if (columnasRol === null) {
+        const r = await db.query(
+            `SELECT column_name FROM information_schema.columns
+             WHERE table_schema = 'public' AND table_name = 'roles'`
+        );
+        columnasRol = new Set(r.rows.map((x) => x.column_name));
+    }
+    const v2 = columnasRol.has("nivel");
+    return v2
+        ? `SELECT u.id_role, u.estado, r.clave, r.nivel, r.alcance_total, r.solo_lectura, r.region, r.tarifas
+           FROM usuarios u LEFT JOIN roles r ON r.id_role = u.id_role
+           WHERE u.id_usuario = $1`
+        : `SELECT u.id_role, u.estado FROM usuarios u WHERE u.id_usuario = $1`;
+};
+
 // ----------------------------------------------------------------------------
 // verifyToken — valida la sesión
 // ----------------------------------------------------------------------------
-// Va SIEMPRE primero en la cadena de middlewares: los demás guards asumen
-// que req.id_role ya existe.
 export const verifyToken = async (req, res, next) => {
     // ---- 1) El token ----
     let payload;
-
     try {
         const header = req.headers.authorization;
-
         if (!header || !header.startsWith("Bearer ")) {
-            return res.status(401).json({
-                error: "No se envió el token de sesión"
-            });
+            return res.status(401).json({ error: "No se envió el token de sesión" });
         }
-
-        const token = header.split(" ")[1];
-        payload = jwt.verify(token, process.env.JWT_SECRET);
+        payload = jwt.verify(header.split(" ")[1], process.env.JWT_SECRET);
     } catch (error) {
-        // Se distingue el vencimiento del token inválido: al frontend le
-        // sirve para decidir si redirige al login o solo avisa.
         if (error.name === "TokenExpiredError") {
-            return res.status(401).json({
-                error: "Tu sesión expiró, vuelve a iniciar sesión",
-                expirado: true
-            });
+            return res.status(401).json({ error: "Tu sesión expiró, vuelve a iniciar sesión", expirado: true });
         }
-
         return res.status(401).json({ error: "Token inválido" });
     }
 
-    // Se aceptan varias formas del campo porque el login pudo firmarlo con
-    // nombres distintos según la versión.
     const idUsuario = payload.id_usuario ?? payload.id ?? null;
-
     if (!idUsuario) {
-        return res.status(401).json({
-            error: "El token no contiene los datos de sesión esperados"
-        });
+        return res.status(401).json({ error: "El token no contiene los datos de sesión esperados" });
     }
 
-    // ---- 2) La cuenta, contra la BD ----
-    // Va en su propio try: si la BD falla es un 500, no un "token inválido".
-    // Confundirlos mandaría al usuario al login por un problema de servidor.
+    // ---- 2) La cuenta y su rol, contra la BD ----
     try {
-        const result = await db.query(
-            `SELECT id_role, estado FROM usuarios WHERE id_usuario = $1`,
-            [idUsuario]
-        );
-
+        const result = await db.query(await consultaCuenta(), [idUsuario]);
         const cuenta = result.rows[0];
 
         if (!cuenta || Number(cuenta.estado) !== 1) {
-            return res.status(401).json({
-                error: "Tu cuenta está deshabilitada o ya no existe",
-                deshabilitado: true
-            });
+            return res.status(401).json({ error: "Tu cuenta está deshabilitada o ya no existe", deshabilitado: true });
         }
 
+        const idRole = Number(cuenta.id_role);
+        const nivel = Number(cuenta.nivel ?? NIVEL_POR_ID[idRole] ?? 4);
+
         req.id_usuario = Number(idUsuario);
-        // El rol de la BD, no el del token: así un cambio de rol surte
-        // efecto de inmediato.
-        req.id_role = Number(cuenta.id_role);
-        req.usuario = { ...payload, id_role: req.id_role };
+        req.id_role = idRole;
+        req.nivel = nivel;
+        req.rol = {
+            clave: cuenta.clave ?? null,
+            nivel,
+            // Sin migración: admin y coordinador conservan el alcance total
+            alcance_total: cuenta.alcance_total ?? [1, 2].includes(idRole),
+            solo_lectura: Boolean(cuenta.solo_lectura),
+            region: cuenta.region ?? null,
+            tarifas: cuenta.tarifas ?? (idRole === 1 ? "autorizar" : null)
+        };
+        req.usuario = { ...payload, id_role: idRole, nivel };
+
+        // ---- 3) Solo lectura: nada que no sea consultar ----
+        if (req.rol.solo_lectura && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
+            const ruta = req.originalUrl.split("?")[0];
+            if (!PERMITIDAS_SOLO_LECTURA.some((r) => r.test(ruta))) {
+                return res.status(403).json({ error: "Tu rol es de solo lectura: puedes consultar, pero no registrar ni modificar." });
+            }
+        }
 
         next();
     } catch (error) {
         console.error("Error al validar la sesión contra la BD:", error);
-        return res.status(500).json({
-            error: "No se pudo validar la sesión"
-        });
+        return res.status(500).json({ error: "No se pudo validar la sesión" });
     }
 };
 
 // ----------------------------------------------------------------------------
-// Guards por rol
+// Guards por nivel
 // ----------------------------------------------------------------------------
-// Fábrica de guards: evita repetir la misma comparación cuatro veces.
-const guardDeRol = (nivelMinimo, etiqueta) => {
-    return (req, res, next) => {
-        if (!req.id_role) {
-            return res.status(401).json({ error: "Sesión no válida" });
-        }
-
-        // Menor número = más privilegios. Admin (1) pasa todos los guards.
-        if (req.id_role <= nivelMinimo) {
-            return next();
-        }
-
-        return res.status(403).json({
-            error: `Necesitas permisos de ${etiqueta} para esta acción`
-        });
-    };
+const guardDeRol = (nivelMinimo, etiqueta) => (req, res, next) => {
+    if (!req.nivel) return res.status(401).json({ error: "Sesión no válida" });
+    if (req.nivel <= nivelMinimo) return next();
+    return res.status(403).json({ error: `Necesitas permisos de ${etiqueta} para esta acción` });
 };
 
 export const verifyAdmin       = guardDeRol(ROLES.ADMIN, "administrador");
@@ -153,19 +143,28 @@ export const verifySupervisor  = guardDeRol(ROLES.SUPERVISOR, "supervisor");
 export const verifyOperativo   = guardDeRol(ROLES.OPERATIVO, "operativo");
 
 // ----------------------------------------------------------------------------
+// Guard de tarifas
+// ----------------------------------------------------------------------------
+//   verifyTarifas("ver")        ver · capturar · autorizar
+//   verifyTarifas("capturar")   capturar · autorizar
+//   verifyTarifas("autorizar")  autorizar (gerente y admin)
+const ORDEN_TARIFAS = { ver: 1, capturar: 2, autorizar: 3 };
+export const verifyTarifas = (minimo) => (req, res, next) => {
+    const propio = ORDEN_TARIFAS[req.rol?.tarifas] ?? 0;
+    if (propio >= ORDEN_TARIFAS[minimo]) return next();
+    return res.status(403).json({
+        error: minimo === "autorizar"
+            ? "Solo el gerente de logística puede autorizar, rechazar o corregir tarifas"
+            : "Tu rol no tiene acceso a las tarifas logísticas"
+    });
+};
+
+// ----------------------------------------------------------------------------
 // firmarToken — se usa en el login
 // ----------------------------------------------------------------------------
-// 12 horas cubre un turno completo con margen. Con la validación contra la
-// BD, la duración ya no es un riesgo de seguridad: deshabilitar la cuenta
-// corta el acceso aunque el token siga vigente.
-export const firmarToken = (usuario) => {
-    return jwt.sign(
-        {
-            id_usuario: usuario.id_usuario,
-            usuario: usuario.usuario,
-            id_role: usuario.id_role
-        },
+export const firmarToken = (usuario) =>
+    jwt.sign(
+        { id_usuario: usuario.id_usuario, usuario: usuario.usuario, id_role: usuario.id_role },
         process.env.JWT_SECRET,
         { expiresIn: "12h" }
     );
-};

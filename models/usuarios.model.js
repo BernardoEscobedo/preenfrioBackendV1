@@ -45,10 +45,11 @@ const SELECT_USUARIO = `
         e.estado            AS empleado_estado,
         e.turno,
         e.zona,
+        r.descripcion       AS rol_descripcion,
         (SELECT COUNT(*) FROM usuarios_camaras uc
           WHERE uc.id_usuario = u.id_usuario AND uc.fecha_fin IS NULL
         ) AS camaras_asignadas,
-        CASE WHEN u.id_role IN (1, 2) THEN TRUE ELSE FALSE END AS alcance_total
+        COALESCE((SELECT ro.alcance_total = 1 FROM roles ro WHERE ro.id_role = u.id_role), FALSE) AS alcance_total
     FROM usuarios u
     JOIN roles     r ON r.id_role     = u.id_role
     JOIN empleados e ON e.id_empleado = u.id_empleado
@@ -87,7 +88,8 @@ const existeUsuario = async (usuario, id_excluir = null) => {
     return result.rows.length > 0;
 };
 
-// Supervisores y operativos HABILITADOS sin zona de trabajo: no verán nada.
+// Cuentas HABILITADAS cuyo rol no ve todas las cámaras (supervisor,
+// operativo y coordinadores de transporte) y no tienen zona: no verán nada.
 const getSinCamaras = async () => {
     const result = await db.query(
         `
@@ -99,7 +101,7 @@ const getSinCamaras = async () => {
         JOIN empleados e ON e.id_empleado = u.id_empleado
         LEFT JOIN usuarios_camaras uc
                ON uc.id_usuario = u.id_usuario AND uc.fecha_fin IS NULL
-        WHERE u.id_role IN (3, 4)
+        WHERE COALESCE(r.alcance_total, 0) = 0
           AND u.estado = 1
           AND uc.id_usuario IS NULL
         ORDER BY u.usuario

@@ -107,7 +107,9 @@ const createUsuario = async (req, res) => {
 
         const avisos = [];
 
-        if ([3, 4].includes(Number(id_role))) {
+        // Todo rol sin alcance total (supervisor, operativo, coordinadores de
+        // transporte) necesita cámaras asignadas para ver datos.
+        if (completo && !completo.alcance_total) {
             avisos.push("Asigna su zona de trabajo: sin cámaras asignadas no verá ningún dato.");
         }
 
@@ -167,11 +169,14 @@ const updateUsuario = async (req, res) => {
 
         const completo = await usuariosModel.getUsuarioById(id);
         const cambioRol = Number(existente.id_role) !== Number(id_role);
+        const quedaSinZona =
+            cambioRol && !completo.alcance_total && Number(completo.camaras_asignadas) === 0;
 
         res.status(200).json({
             ...completo,
             aviso: cambioRol
-                ? "El nuevo rol aplica desde la siguiente acción del usuario, sin que tenga que volver a iniciar sesión."
+                ? "El nuevo rol aplica desde la siguiente acción del usuario, sin que tenga que volver a iniciar sesión." +
+                  (quedaSinZona ? " Este rol solo ve sus cámaras: asígnale su zona de trabajo." : "")
                 : null
         });
     } catch (error) {
@@ -269,7 +274,7 @@ const habilitarUsuario = async (req, res) => {
         });
 
         const sinZona =
-            [3, 4].includes(Number(existente.id_role)) &&
+            !existente.alcance_total &&
             Number(existente.camaras_asignadas) === 0;
 
         res.status(200).json({

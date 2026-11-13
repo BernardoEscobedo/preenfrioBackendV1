@@ -6,7 +6,7 @@
 // invisible al final impida iniciar sesión.
 // ============================================================================
 
-const ROLES_VALIDOS = [1, 2, 3, 4];
+const ROLES_VALIDOS = [1, 2, 3, 4, 5, 6, 7, 8, 9];
 
 // Valida el alta (exige contraseña)
 export const validarUsuarioNuevo = (req, res, next) => {
