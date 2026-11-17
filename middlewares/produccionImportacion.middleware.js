@@ -95,7 +95,7 @@ export const validarAsignacionCamara = (req, res, next) => {
 
     const camara = Number(id_camara);
     if (!Number.isInteger(camara) || camara <= 0) {
-        return res.status(400).json({ error: "Selecciona la cámara de preenfrío" });
+        return res.status(400).json({ error: "Selecciona la cámara (preenfrío o conservación)" });
     }
 
     req.body = { ids: [...new Set(numeros)], id_camara: camara };

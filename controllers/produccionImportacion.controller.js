@@ -12,7 +12,8 @@ import { evaluarFilas, marcarYaImportadas, resumir } from "../utils/importacionP
 //      cambio vuelve a pedir la vista previa.
 //   4. POST /confirmar vuelve a evaluar TODO dentro de una transacción y
 //      guarda las filas ✅ y ⚠️, sin cámara.
-//   5. El coordinador asigna el preenfrío en PATCH /asignar-camara.
+//   5. El coordinador asigna preenfrío o conservación en PATCH /asignar-camara.
+//      Lo que no se asigna sale directo de finca.
 //
 // LA CONFIRMACIÓN NO CONFÍA EN LA VISTA PREVIA
 //   Entre una y otra puede cambiar un catálogo u otra persona puede subir el
@@ -147,7 +148,7 @@ const getCamaras = async (req, res) => {
         res.status(200).json(await model.getCamarasPreenfrio());
     } catch (error) {
         console.error("Error al obtener cámaras:", error);
-        res.status(500).json({ error: "Error al obtener las cámaras de preenfrío" });
+        res.status(500).json({ error: "Error al obtener las cámaras" });
     }
 };
 
@@ -171,10 +172,11 @@ const asignarCamara = async (req, res) => {
             await client.query("ROLLBACK");
             return res.status(409).json({ error: `"${camara.nombre_camara}" está fuera de servicio` });
         }
-        if (Number(camara.tipo_camara) !== 1) {
+        // Preenfrío (1) o conservación (2). Una caja temporal no se planea.
+        if (![1, 2].includes(Number(camara.tipo_camara))) {
             await client.query("ROLLBACK");
             return res.status(409).json({
-                error: `"${camara.nombre_camara}" es de conservación: la planeación solo asigna preenfrío`
+                error: `"${camara.nombre_camara}" no es preenfrío ni conservación: no se le asigna producción`
             });
         }
 
@@ -183,7 +185,7 @@ const asignarCamara = async (req, res) => {
         if (filas.length !== ids.length) problemas.push(`${ids.length - filas.length} línea(s) no existen`);
         for (const f of filas) {
             if (Number(f.estado) === 0) problemas.push(`${f.codigo_lote} está cancelada`);
-            else if (f.id_camara !== null) problemas.push(`${f.codigo_lote} ya tiene preenfrío asignado`);
+            else if (f.id_camara !== null) problemas.push(`${f.codigo_lote} ya tiene cámara asignada`);
             else if (f.recepciones > 0) problemas.push(`${f.codigo_lote} ya tiene recepciones`);
         }
         if (problemas.length) {
@@ -211,7 +213,7 @@ const asignarCamara = async (req, res) => {
     } catch (error) {
         await client.query("ROLLBACK");
         console.error("Error al asignar cámara:", error);
-        res.status(500).json({ error: "Error al asignar el preenfrío" });
+        res.status(500).json({ error: "Error al asignar la cámara" });
     } finally {
         client.release();
     }

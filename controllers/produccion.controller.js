@@ -131,7 +131,8 @@ const validarCoherencia = async ({ id_finca, id_productor, id_camara }) => {
         };
     }
 
-    // 3) La cámara existe, está operativa y es de preenfrío (NULL = CEDA directo)
+    // 3) La cámara existe, está operativa y es preenfrío o conservación
+    //    (NULL = directo de finca)
     if (id_camara !== null && id_camara !== undefined) {
         const problema = await validarCamaraPreenfrio(id_camara);
         if (problema) return problema;
@@ -140,7 +141,7 @@ const validarCoherencia = async ({ id_finca, id_productor, id_camara }) => {
     return null;
 };
 
-/** La cámara existe, está activa y es de preenfrío. */
+/** La cámara existe, está activa y es preenfrío (1) o conservación (2). */
 const validarCamaraPreenfrio = async (id_camara) => {
     const camara = await camarasModel.getCamaraById(id_camara);
     if (!camara) {
@@ -152,10 +153,10 @@ const validarCamaraPreenfrio = async (id_camara) => {
             error: `La cámara "${camara.nombre_camara}" está fuera de servicio`
         };
     }
-    if (Number(camara.tipo_camara) !== 1) {
+    if (![1, 2].includes(Number(camara.tipo_camara))) {
         return {
             status: 409,
-            error: `"${camara.nombre_camara}" no es de preenfrío. La planeación solo asigna cámaras de preenfrío.`
+            error: `"${camara.nombre_camara}" no es preenfrío ni conservación: no se le asigna producción.`
         };
     }
     return null;
@@ -297,7 +298,7 @@ const reasignarCamara = async (req, res) => {
         const nueva = id_camara === null || id_camara === undefined ? null : Number(id_camara);
         if (actual === nueva) {
             return res.status(409).json({
-                error: nueva === null ? "La producción ya está como CEDA directo" : `El lote ya está asignado a "${existente.nombre_camara}"`
+                error: nueva === null ? "La producción ya está como directo de finca" : `El lote ya está asignado a "${existente.nombre_camara}"`
             });
         }
 
@@ -321,15 +322,15 @@ const reasignarCamara = async (req, res) => {
             );
         }
 
-        const destino = nueva === null ? "CEDA directo (sin preenfrío)" : `"${completa.nombre_camara}"`;
+        const destino = nueva === null ? "directo de finca (sin cámara)" : `"${completa.nombre_camara}"`;
         res.status(200).json({
-            mensaje: `Lote ${completa.codigo_lote}: ${existente.nombre_camara ?? "sin preenfrío"} → ${destino}`,
+            mensaje: `Lote ${completa.codigo_lote}: ${existente.nombre_camara ?? "sin cámara"} → ${destino}`,
             produccion: completa,
             avisos
         });
     } catch (error) {
         console.error("Error al reasignar la camara:", error);
-        res.status(500).json({ error: "Error al cambiar el preenfrío" });
+        res.status(500).json({ error: "Error al cambiar la cámara" });
     }
 };
 

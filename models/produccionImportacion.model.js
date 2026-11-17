@@ -7,8 +7,8 @@ import { db } from "../database/connection.database.js";
 // transacción): la confirmación evalúa, cuenta duplicados e inserta dentro
 // de la misma transacción.
 //
-// La producción se importa con id_camara NULL. El coordinador la asigna
-// después; lo que no se asigna no pasa por preenfrío.
+// La producción se importa con id_camara NULL. El coordinador la asigna a un
+// preenfrío o a una conservación; lo que no se asigna sale directo de finca.
 // ============================================================================
 
 // ----------------------------------------------------------------------------
@@ -182,15 +182,16 @@ const getSinCamara = async ({ semana = null, fecha_empaque = null } = {}) => {
     return result.rows;
 };
 
-// Cámaras de preenfrío operativas con su ocupación actual
+// Cámaras de preenfrío (1) y conservación (2) operativas con su ocupación.
+// Preenfríos primero. Las cajas temporales (3) no se planean.
 const getCamarasPreenfrio = async () => {
     const result = await db.query(
-        `SELECT id_camara, nombre_camara, ubicacion, capacidad_max_tarimas,
+        `SELECT id_camara, nombre_camara, tipo_camara, ubicacion, capacidad_max_tarimas,
                 tarimas_ocupadas, tarimas_en_espera, en_mantenimiento,
                 tarimas_disponibles_operativas
          FROM vw_disponibilidad_camaras
-         WHERE tipo_camara = 1 AND estado = 1
-         ORDER BY nombre_camara`
+         WHERE tipo_camara IN (1, 2) AND estado = 1
+         ORDER BY tipo_camara, nombre_camara`
     );
     return result.rows;
 };
