@@ -22,6 +22,11 @@ import { db } from "../database/connection.database.js";
 //   fn_camaras_usuario también valida estado = 1, así que una sesión ya
 //   abierta que se deshabilite se queda sin cámaras visibles en cuanto
 //   refresque el perfil.
+//
+// v3 · ZONA
+//   La zona del empleado sale del catálogo zonas (empleados.id_zona). Se
+//   devuelve id_zona y, como "zona", el nombre (CHIAPAS / COLIMA / TABASCO)
+//   para que el frontend siga mostrando el texto como antes.
 // ============================================================================
 
 /**
@@ -43,7 +48,8 @@ const buscarPorUsuario = async (usuario) => {
             e.nombre            AS nombre_empleado,
             e.apellidos         AS apellidos_empleado,
             e.turno,
-            e.zona,
+            e.id_zona,
+            z.nombre            AS zona,
             -- Cámaras visibles según el rol y sus asignaciones vigentes.
             -- El frontend las usa para mostrar avisos del tipo
             -- "solo ves tus cámaras"; la restricción real vive en el backend.
@@ -51,6 +57,7 @@ const buscarPorUsuario = async (usuario) => {
         FROM usuarios u
         JOIN roles     r ON r.id_role     = u.id_role
         JOIN empleados e ON e.id_empleado = u.id_empleado
+        LEFT JOIN zonas z ON z.id_zona    = e.id_zona
         WHERE u.usuario = $1
           AND u.estado = 1
         `,
@@ -80,11 +87,13 @@ const getPerfil = async (id_usuario) => {
             e.nombre            AS nombre_empleado,
             e.apellidos         AS apellidos_empleado,
             e.turno,
-            e.zona,
+            e.id_zona,
+            z.nombre            AS zona,
             fn_camaras_usuario(u.id_usuario) AS camaras
         FROM usuarios u
         JOIN roles     r ON r.id_role     = u.id_role
         JOIN empleados e ON e.id_empleado = u.id_empleado
+        LEFT JOIN zonas z ON z.id_zona    = e.id_zona
         WHERE u.id_usuario = $1
           AND u.estado = 1
         `,

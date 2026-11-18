@@ -60,6 +60,7 @@ import tarimasRouter from "./routes/tarimas.route.js";
 import { middlewareActivarProgramados, iniciarActivadorProgramados } from "./utils/mantenimientosProgramados.js";
 import temporalesRouter from "./routes/temporales.route.js";
 import packingRouter from "./routes/packing.route.js";
+import zonasRouter from "./routes/zonas.route.js";
 
 // ============================================================================
 // VERIFICACIÓN DE ARRANQUE
@@ -150,6 +151,7 @@ app.use(`${API}/tarimas`, tarimasRouter);
 app.use(API, middlewareActivarProgramados);
 app.use(`${API}/temporales`, temporalesRouter);
 app.use(`${API}/packing`, packingRouter);
+app.use(`${API}/zonas`, zonasRouter);
 
 // ---- v3.0 ----
 // Fotos y videos de despachos y pulpeos, almacenados en SharePoint

@@ -5,13 +5,9 @@ import { zonaActual, veSinCamara } from "../utils/contextoZona.js";
 // PRODUCCIÓN
 // ============================================================================
 // Cada renglón es una línea del plan diario de logística: qué finca empacó,
-// cuánto, para qué cliente y a qué cámara de preenfrío va.
+// cuánto, para qué cliente y a qué cámara va.
 //
-// PRIMER MÓDULO CON ALCANCE POR CÁMARA
-//   Los catálogos anteriores no se filtraban porque un productor o un SKU no
-//   pertenecen a una planta. La producción sí: id_camara define dónde se va
-//   a enfriar esa fruta.
-//
+// ALCANCE POR CÁMARA
 //   getProduccion recibe el arreglo desde cargarAlcance:
 //       null   -> sin restricción (Admin / Coordinador)
 //       [1,2]  -> solo esas cámaras (Supervisor / Operativo)
@@ -22,31 +18,25 @@ import { zonaActual, veSinCamara } from "../utils/contextoZona.js";
 //   pero solo las de su zona.
 //
 // ZONA (v3)
-//   Además de las cámaras, cada usuario ve solo la producción de fincas de
-//   su zona (fincas.zona contra empleados.zona). Admin, gerente y analista
-//   ven todas. La zona sale de utils/contextoZona.js (la pone cargarAlcance).
+//   produccion.id_zona → zonas. NO se captura: la pone el trigger
+//   trg_produccion_zona desde la finca (y llena "region" con el nombre).
+//   Cada usuario ve solo la producción de su zona (contra empleados.id_zona).
+//   Admin, gerente y analista ven todas. La zona sale de
+//   utils/contextoZona.js (la pone cargarAlcance).
 //
 // EL CÓDIGO DE LOTE SE GENERA EN LA BD
-//   No se arma en JavaScript: se llama a fn_generar_lote() dentro del mismo
-//   INSERT, tomando zona, códigos y turno directo de los catálogos. Así el
-//   lote no puede desincronizarse de la finca que lo originó, y si mañana
-//   cambia el formato se cambia en un solo lugar.
+//   Se llama a fn_generar_lote() dentro del mismo INSERT, tomando zona,
+//   códigos y turno directo de los catálogos.
 //
 //       Zona(1) Productor(2) Finca(3) - Semana(2) FechaDDMM(4) - Turno(1)
 //       Ej: B12015-251806-1
 //
 // EL ESTADO NO SE TOCA DESDE AQUÍ
-//   produccion.estado lo mantiene al día el trigger
-//   trg_actualizar_estado_produccion según lo que se va recibiendo
-//   (1 planeada → 2 en recepción → 3 recibida). Por eso updateProduccion NO
-//   escribe esa columna: si lo hiciera, guardar un comentario podría
-//   regresar a "planeada" una producción ya recibida.
-//   La cancelación (estado 0) sí es manual y tiene su propio método.
+//   produccion.estado lo mantiene el trigger trg_actualizar_estado_produccion
+//   (1 planeada → 2 en recepción → 3 recibida). La cancelación (estado 0)
+//   sí es manual y tiene su propio método.
 // ============================================================================
 
-// Los catálogos van resueltos en el SELECT para que el frontend no tenga
-// que hacer una consulta por cada renglón de la tabla.
-//
 // 'calidad' se toma de sku_pt vía JOIN: produccion no la guarda a propósito,
 // para que no pueda decir PRIMERA mientras su SKU dice otra cosa.
 const SELECT_PRODUCCION = `
@@ -55,13 +45,8 @@ const SELECT_PRODUCCION = `
         f.codigo_finca,
         f.nombre            AS nombre_finca,
         f.org_inv_nombre,
-        f.zona,
-        CASE f.zona
-            WHEN 1 THEN 'CHIAPAS'
-            WHEN 2 THEN 'COLIMA'
-            WHEN 3 THEN 'TABASCO'
-            ELSE 'SIN ZONA'
-        END                 AS zona_nombre,
+        p.id_zona           AS zona,
+        COALESCE(z.nombre, 'SIN ZONA') AS zona_nombre,
         pr.codigo_productor,
         pr.nombre           AS nombre_productor,
         s.codigo_sku,
@@ -90,6 +75,7 @@ const SELECT_PRODUCCION = `
     JOIN productores   pr  ON pr.id_productor = p.id_productor
     JOIN sku_pt        s   ON s.id_sku        = p.id_sku
     JOIN cedis_cliente cc  ON cc.id_cc        = p.id_cc
+    LEFT JOIN zonas    z   ON z.id_zona       = p.id_zona
     LEFT JOIN camaras  cam ON cam.id_camara   = p.id_camara
     LEFT JOIN (
         SELECT id_produccion,
@@ -105,13 +91,9 @@ const SELECT_PRODUCCION = `
 // ----------------------------------------------------------------------------
 // Listado con filtros y alcance
 // ----------------------------------------------------------------------------
-// El patrón ($n::TIPO IS NULL OR ...) evita armar SQL dinámico: si el
-// parámetro llega NULL la condición se cumple siempre y la misma query
-// sirve para todos los casos.
-//
 // Alcance por cámara ($8): con = ANY, las filas sin cámara quedan fuera,
 // salvo que el usuario vea las sin cámara de su zona ($11, coordinadores de
-// transporte). Zona ($10): siempre por la finca.
+// transporte). Zona ($10): produccion.id_zona.
 const getProduccion = async (
     {
         semana = null,
@@ -142,7 +124,7 @@ const getProduccion = async (
                OR f.nombre ILIKE '%' || $9 || '%'
                OR cc.cliente ILIKE '%' || $9 || '%'
                OR cc.acronimo ILIKE '%' || $9 || '%')
-          AND ($10::INT IS NULL OR f.zona = $10)
+          AND ($10::INT IS NULL OR p.id_zona = $10)
         ORDER BY p.fecha_empaque DESC, p.id_produccion DESC
         `,
         [
@@ -162,14 +144,11 @@ const getProduccion = async (
     return result.rows;
 };
 
-// Una producción por id, SIN filtrar por cámara.
-// El controller compara el resultado después, para poder distinguir entre
-// "no existe" (404) y "existe pero no es de tu planta" (403). Es el mismo
-// criterio que usa camaras.model.js.
-// La ZONA sí se filtra: la producción de otra zona se trata como inexistente.
+// Una producción por id, SIN filtrar por cámara (el controller distingue
+// 404 de 403). La de otra ZONA se trata como inexistente.
 const getProduccionById = async (id_produccion) => {
     const result = await db.query(
-        `${SELECT_PRODUCCION} WHERE p.id_produccion = $1 AND ($2::INT IS NULL OR f.zona = $2)`,
+        `${SELECT_PRODUCCION} WHERE p.id_produccion = $1 AND ($2::INT IS NULL OR p.id_zona = $2)`,
         [id_produccion, zonaActual()]
     );
     return result.rows[0];
@@ -178,13 +157,9 @@ const getProduccionById = async (id_produccion) => {
 // ----------------------------------------------------------------------------
 // Alta
 // ----------------------------------------------------------------------------
-// El codigo_lote se calcula dentro del propio INSERT: el SELECT cruza las
-// tres tablas de catálogo (cada una devuelve una sola fila) y pasa sus
-// valores a fn_generar_lote.
-//
-// Ventaja sobre generarlo en JavaScript: el lote SIEMPRE corresponde a la
-// finca, el productor y el SKU que realmente se guardaron. No hay forma de
-// que el backend mande un lote que no cuadre con las FK de su propia fila.
+// El codigo_lote se calcula dentro del propio INSERT. id_zona y region los
+// pone trg_produccion_zona desde la finca: lo que mande el formulario en
+// "region" se ignora.
 const createProduccion = async ({
     semana,
     region,
@@ -245,14 +220,9 @@ const createProduccion = async ({
 // ----------------------------------------------------------------------------
 // Edición
 // ----------------------------------------------------------------------------
-// OJO: NO escribe la columna 'estado'. La mantiene el trigger según lo
-// recibido; si este UPDATE la tocara, guardar un comentario podría regresar
-// a "planeada" una producción que ya está recibida.
-//
-// El codigo_lote se RECALCULA porque los datos que lo componen (finca,
-// productor, SKU, semana, fecha de empaque) sí son editables. Dejarlo fijo
-// haría que una corrección de fecha produjera un lote que ya no describe su
-// propia fruta.
+// NO escribe 'estado' (lo mantiene el trigger). El codigo_lote se recalcula
+// porque finca, productor, SKU, semana y fecha son editables. Si cambia la
+// finca, trg_produccion_zona recalcula id_zona y region.
 const updateProduccion = async (
     id_produccion,
     {
@@ -320,11 +290,6 @@ const updateProduccion = async (
 // ----------------------------------------------------------------------------
 // Reasignación de cámara
 // ----------------------------------------------------------------------------
-// Endpoint propio, separado del UPDATE completo, porque es la operación más
-// frecuente del planeador: mover fruta de un preenfrío saturado a otro con
-// espacio. Obligar a reenviar las quince columnas para cambiar una sola
-// invitaba a errores de captura.
-//
 // Admite NULL para marcar "directo de finca, sin cámara".
 const reasignarCamara = async (id_produccion, id_camara) => {
     const result = await db.query(
@@ -341,11 +306,8 @@ const reasignarCamara = async (id_produccion, id_camara) => {
 // ----------------------------------------------------------------------------
 // Cancelación
 // ----------------------------------------------------------------------------
-// estado = 0. Es el único valor del ciclo de vida que se pone a mano: el
-// trigger respeta el 0 y nunca lo pisa (su UPDATE lleva "AND estado <> 0").
-//
-// No se borra la fila: si ya hubo recepciones, sus ocupaciones y
-// movimientos siguen apuntando aquí.
+// estado = 0. No se borra la fila: si ya hubo recepciones, sus ocupaciones
+// y movimientos siguen apuntando aquí.
 const cancelarProduccion = async (id_produccion) => {
     const result = await db.query(
         `
@@ -358,16 +320,14 @@ const cancelarProduccion = async (id_produccion) => {
     return result.rows[0];
 };
 
-// Reactivar una cancelada.
-// Se recalcula el estado con el mismo criterio del trigger, en vez de
-// asumir "planeada": si mientras estuvo cancelada quedaron recepciones
-// activas, debe volver a 2 o 3, no a 1.
+// Reactivar una cancelada: se recalcula el estado con el mismo criterio del
+// trigger, en vez de asumir "planeada".
 const reactivarProduccion = async (id_produccion) => {
     const result = await db.query(
         `
         UPDATE produccion p
         SET estado = CASE
-            WHEN COALESCE(r.cajas, 0) <= 0            THEN 1
+            WHEN COALESCE(r.cajas, 0) <= 0                 THEN 1
             WHEN COALESCE(r.cajas, 0) < p.cajas_procesadas THEN 2
             ELSE 3
         END
@@ -385,8 +345,7 @@ const reactivarProduccion = async (id_produccion) => {
 };
 
 // Recepciones ligadas: el controller las consulta antes de permitir editar
-// o cancelar. Una producción con fruta ya recibida no debería cambiar de
-// finca o de SKU sin que alguien lo note.
+// o cancelar.
 const getDependencias = async (id_produccion) => {
     const result = await db.query(
         `
@@ -406,28 +365,26 @@ const getDependencias = async (id_produccion) => {
 // ----------------------------------------------------------------------------
 // Resumen por semana — encabezado del dashboard de planeación
 // ----------------------------------------------------------------------------
-// Respeta el alcance y la zona: un supervisor ve el resumen de SU planta, y
-// un coordinador de Colima solo el de Colima.
+// Respeta el alcance y la zona.
 const getResumenSemana = async (semana, camaras = null) => {
     const result = await db.query(
         `
         SELECT
             p.semana,
-            COUNT(*)                          AS total_lineas,
-            SUM(p.cajas_procesadas)           AS cajas_planeadas,
-            SUM(p.estiba_pallets)             AS tarimas_planeadas,
+            COUNT(*)                             AS total_lineas,
+            SUM(p.cajas_procesadas)              AS cajas_planeadas,
+            SUM(p.estiba_pallets)                AS tarimas_planeadas,
             COUNT(*) FILTER (WHERE p.estado = 1) AS planeadas,
             COUNT(*) FILTER (WHERE p.estado = 2) AS en_recepcion,
             COUNT(*) FILTER (WHERE p.estado = 3) AS recibidas,
             COUNT(*) FILTER (WHERE p.estado = 0) AS canceladas,
             COUNT(*) FILTER (WHERE p.id_camara IS NULL AND p.estado <> 0)
-                                              AS sin_preenfrio
+                                                 AS sin_preenfrio
         FROM produccion p
-        JOIN fincas f ON f.id_finca = p.id_finca
         WHERE ($1::INT IS NULL OR p.semana = $1)
           AND ($2::INT[] IS NULL OR p.id_camara = ANY($2)
                OR (p.id_camara IS NULL AND $4::BOOLEAN))
-          AND ($3::INT IS NULL OR f.zona = $3)
+          AND ($3::INT IS NULL OR p.id_zona = $3)
         GROUP BY p.semana
         ORDER BY p.semana DESC
         `,

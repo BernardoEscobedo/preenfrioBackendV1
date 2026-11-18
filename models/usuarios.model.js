@@ -10,6 +10,9 @@ import { conContextoAuditoria } from "../utils/auditoriaContexto.js";
 // ZONA DE TRABAJO — se maneja APARTE (§ Zona de trabajo). usuarios_camaras
 // conserva el histórico con fecha_fin.
 //
+// ZONA (v3): la del empleado, del catálogo zonas (empleados.id_zona). Se
+// devuelve id_zona y, como "zona", su nombre (CHIAPAS / COLIMA / TABASCO).
+//
 // SOBRE EL HASH
 //   password_hash NUNCA se devuelve en las consultas de lectura. Solo el
 //   login lo trae (auth.model.js).
@@ -44,7 +47,8 @@ const SELECT_USUARIO = `
         e.apellidos         AS apellidos_empleado,
         e.estado            AS empleado_estado,
         e.turno,
-        e.zona,
+        e.id_zona,
+        z.nombre            AS zona,
         r.descripcion       AS rol_descripcion,
         (SELECT COUNT(*) FROM usuarios_camaras uc
           WHERE uc.id_usuario = u.id_usuario AND uc.fecha_fin IS NULL
@@ -53,6 +57,7 @@ const SELECT_USUARIO = `
     FROM usuarios u
     JOIN roles     r ON r.id_role     = u.id_role
     JOIN empleados e ON e.id_empleado = u.id_empleado
+    LEFT JOIN zonas z ON z.id_zona    = e.id_zona
 `;
 
 // ---------------------------------------------------------
@@ -268,7 +273,6 @@ const quitarCamara = async (id_usuario, id_camara) => {
 // Reemplaza la zona completa en una transacción.
 const reemplazarZonaTrabajo = async (id_usuario, camaras = []) => {
     const client = await db.connect();
-
     try {
         await client.query("BEGIN");
 

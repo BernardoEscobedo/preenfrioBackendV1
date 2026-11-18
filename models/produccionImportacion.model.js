@@ -2,7 +2,7 @@ import { db } from "../database/connection.database.js";
 import { zonaActual } from "../utils/contextoZona.js";
 
 // ============================================================================
-// PRODUCCIÓN · IMPORTACIÓN DESDE EXCEL Y ASIGNACIÓN DE PREENFRÍO
+// PRODUCCIÓN · IMPORTACIÓN DESDE EXCEL Y ASIGNACIÓN DE CÁMARA
 // ============================================================================
 // Las funciones que escriben reciben el EJECUTOR (db o un cliente de
 // transacción): la confirmación evalúa, cuenta duplicados e inserta dentro
@@ -11,8 +11,9 @@ import { zonaActual } from "../utils/contextoZona.js";
 // La producción se importa con id_camara NULL. El coordinador la asigna a un
 // preenfrío o a una conservación; lo que no se asigna sale directo de finca.
 //
-// ZONA: la producción sin cámara se filtra por la zona del usuario
-// (fincas.zona contra empleados.zona). Admin, gerente y analista ven todas.
+// ZONA: la producción sin cámara se filtra por la zona de la finca y las
+// cámaras por camaras.id_zona, contra la zona del usuario. Admin, gerente y
+// analista ven todas.
 // ============================================================================
 
 // ----------------------------------------------------------------------------
@@ -188,45 +189,51 @@ const getSinCamara = async ({ semana = null, fecha_empaque = null } = {}) => {
     return result.rows;
 };
 
-// Cámaras de preenfrío (1) y conservación (2) operativas con su ocupación.
-// Preenfríos primero. Las cajas temporales (3) no se planean.
+// Cámaras de preenfrío (1) y conservación (2) operativas con su ocupación,
+// solo las de la zona del usuario. Preenfríos primero. Las cajas temporales
+// (3) no se planean.
 const getCamarasPreenfrio = async () => {
     const result = await db.query(
-        `SELECT id_camara, nombre_camara, tipo_camara, ubicacion, capacidad_max_tarimas,
-                tarimas_ocupadas, tarimas_en_espera, en_mantenimiento,
-                tarimas_disponibles_operativas
-         FROM vw_disponibilidad_camaras
-         WHERE tipo_camara IN (1, 2) AND estado = 1
-         ORDER BY tipo_camara, nombre_camara`
+        `SELECT v.id_camara, v.nombre_camara, v.tipo_camara, v.ubicacion, v.capacidad_max_tarimas,
+                v.tarimas_ocupadas, v.tarimas_en_espera, v.en_mantenimiento,
+                v.tarimas_disponibles_operativas, c.id_zona
+         FROM vw_disponibilidad_camaras v
+         JOIN camaras c ON c.id_camara = v.id_camara
+         WHERE v.tipo_camara IN (1, 2) AND v.estado = 1
+           AND ($1::INT IS NULL OR c.id_zona = $1)
+         ORDER BY v.tipo_camara, v.nombre_camara`,
+        [zonaActual()]
     );
     return result.rows;
 };
 
+// La cámara con su zona: el controller rechaza asignar a otra zona.
 const getCamaraById = async (ejecutor, id_camara) => {
     const result = await ejecutor.query(
-        `SELECT id_camara, nombre_camara, tipo_camara, estado, capacidad_max_tarimas
-         FROM camaras WHERE id_camara = $1`,
-        [id_camara]
+        `SELECT id_camara, nombre_camara, tipo_camara, estado, capacidad_max_tarimas, id_zona
+         FROM camaras
+         WHERE id_camara = $1 AND ($2::INT IS NULL OR id_zona = $2)`,
+        [id_camara, zonaActual()]
     );
     return result.rows[0];
 };
 
 // Filas a asignar, bloqueadas para que nadie las cambie a la vez.
-// Trae la zona de la finca para validar que sean de la zona del usuario.
+// Las de otra zona no se regresan: el controller las trata como inexistentes.
 const getParaAsignar = async (ejecutor, ids) => {
     const result = await ejecutor.query(
         `SELECT p.id_produccion, p.codigo_lote, p.estado, p.id_camara, p.estiba_pallets,
-                (SELECT f.zona FROM fincas f WHERE f.id_finca = p.id_finca) AS zona,
                 (SELECT COUNT(*) FROM recepciones r
                   WHERE r.id_produccion = p.id_produccion AND r.estado = 1)::INT AS recepciones
          FROM produccion p
          WHERE p.id_produccion = ANY($1::INT[])
+           AND ($2::INT IS NULL OR EXISTS (
+               SELECT 1 FROM fincas f WHERE f.id_finca = p.id_finca AND f.zona = $2
+           ))
          FOR UPDATE`,
-        [ids]
+        [ids, zonaActual()]
     );
-    // Lo que no es de la zona del usuario se trata como inexistente
-    const zona = zonaActual();
-    return zona === null ? result.rows : result.rows.filter((r) => Number(r.zona) === zona);
+    return result.rows;
 };
 
 const asignarCamara = async (ejecutor, ids, id_camara) => {

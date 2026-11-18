@@ -6,7 +6,13 @@ import camarasModel from "../models/camaras.model.js";
 // req.camaras lo pone el middleware cargarAlcance:
 //     null  -> Admin / Coordinador (ven todas)
 //     [...] -> Supervisor / Operativo (solo las suyas)
+// req.zona: la zona del usuario (null = todas). Una cámara de otra zona se
+// trata como "no es tuya".
 // ============================================================================
+
+const fueraDeAlcance = (req, camara) =>
+    (Array.isArray(req.camaras) && !req.camaras.includes(Number(camara.id_camara))) ||
+    (req.zona !== null && req.zona !== undefined && Number(camara.id_zona) !== Number(req.zona));
 
 // GET /api/preenfrio/camaras/camaras
 const getCamaras = async (req, res) => {
@@ -31,10 +37,7 @@ const getCamaraById = async (req, res) => {
 
         // El alcance se valida DESPUÉS de traerla, para poder distinguir
         // entre "no existe" (404) y "existe pero no es tuya" (403).
-        if (
-            Array.isArray(req.camaras) &&
-            !req.camaras.includes(Number(camara.id_camara))
-        ) {
+        if (fueraDeAlcance(req, camara)) {
             return res.status(403).json({ error: "No tienes acceso a esa cámara" });
         }
 
@@ -50,15 +53,14 @@ const getCamaraById = async (req, res) => {
 const getCamarasByTipo = async (req, res) => {
     try {
         const { tipo } = req.params;
+
         if (!tipo || ![1, 2].includes(Number(tipo))) {
             return res.status(400).json({
                 error: "El tipo debe ser 1 (preenfrío) o 2 (conservación)"
             });
         }
-        const camaras = await camarasModel.getCamarasByTipo(
-            Number(tipo),
-            req.camaras
-        );
+
+        const camaras = await camarasModel.getCamarasByTipo(Number(tipo), req.camaras);
         res.status(200).json(camaras);
     } catch (error) {
         console.error("Error al obtener camaras por tipo:", error);
@@ -67,17 +69,17 @@ const getCamarasByTipo = async (req, res) => {
 };
 
 // POST /api/preenfrio/camaras/registrarcamara
-// Dar de alta cámaras es decisión de coordinación (ver la ruta): quien
-// llega aquí ya tiene alcance total, así que no hay nada que validar.
 const createCamara = async (req, res) => {
     try {
         const nueva = await camarasModel.createCamara(req.body);
         res.status(201).json(nueva);
     } catch (error) {
         console.error("Error al crear camara:", error);
+        if (error.code === "23503") {
+            return res.status(400).json({ error: "La zona elegida no existe" });
+        }
         res.status(500).json({
-            error: "Error al crear la cámara" +
-                (error.message ? `: ${error.message}` : "")
+            error: "Error al crear la cámara" + (error.message ? `: ${error.message}` : "")
         });
     }
 };
@@ -105,6 +107,7 @@ const updateCamara = async (req, res) => {
                 error: `No puedes bajar la capacidad a ${capacidad_max_tarimas} tarimas: la cámara tiene ${tarimasDentro} dentro. Mueve producto primero.`
             });
         }
+
         if (Number(capacidad_max_cajas) < cajasDentro) {
             return res.status(409).json({
                 error: `No puedes bajar la capacidad a ${capacidad_max_cajas} cajas: la cámara tiene ${cajasDentro} dentro.`
@@ -115,6 +118,9 @@ const updateCamara = async (req, res) => {
         res.status(200).json(actualizada);
     } catch (error) {
         console.error("Error al actualizar camara:", error);
+        if (error.code === "23503") {
+            return res.status(400).json({ error: "La zona elegida no existe" });
+        }
         res.status(500).json({ error: "Error al actualizar la cámara" });
     }
 };
@@ -135,6 +141,7 @@ const deleteCamara = async (req, res) => {
         });
     } catch (error) {
         console.error("Error al eliminar camara:", error);
+
         // La cámara puede estar referenciada por ocupaciones, producción,
         // recepciones, movimientos o asignaciones de usuarios.
         if (error.code === "23503") {
@@ -142,6 +149,7 @@ const deleteCamara = async (req, res) => {
                 error: "No se puede eliminar: la cámara tiene ocupaciones, producción o movimientos asociados"
             });
         }
+
         res.status(500).json({ error: "Error al eliminar la cámara" });
     }
 };

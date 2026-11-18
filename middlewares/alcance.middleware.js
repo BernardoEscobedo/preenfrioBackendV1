@@ -1,6 +1,6 @@
 import { db } from "../database/connection.database.js";
 import { sumarTemporales } from "../utils/alcanceTemporales.js";
-import { correrConZona, ZONA_NUMERO } from "../utils/contextoZona.js";
+import { correrConZona } from "../utils/contextoZona.js";
 
 // ============================================================================
 // ALCANCE POR CÁMARA Y POR ZONA
@@ -13,11 +13,11 @@ import { correrConZona, ZONA_NUMERO } from "../utils/contextoZona.js";
 //   Coordinadores de transporte, supervisores y operativos: las cámaras que
 //   tengan asignadas (fn_camaras_usuario).
 //
-// v3 · ZONA (empleados.zona: CHIAPAS / COLIMA / TABASCO)
-//   Además de las cámaras, cada usuario ve solo la producción de fincas de
-//   SU zona (fincas.zona 1/2/3). Admin, gerente y analista ven todas.
-//   La zona se deja en req.zona y en el contexto de la petición
-//   (utils/contextoZona.js), de donde la leen los modelos.
+// v3 · ZONA (empleados.id_zona → zonas)
+//   Además de las cámaras, cada usuario ve solo lo de SU zona: producción
+//   por la finca (fincas.zona) y cámaras por camaras.id_zona. Admin,
+//   gerente y analista ven todas. La zona se deja en req.zona y en el
+//   contexto de la petición (utils/contextoZona.js).
 //
 // VALORES DE req.camaras
 //   null    → sin restricción
@@ -35,15 +35,15 @@ const ROLES_VEN_SIN_CAMARA = [5, 6, 7];
 const zonaDelUsuario = async (id_usuario, id_role) => {
     if (ROLES_TODAS_LAS_ZONAS.includes(Number(id_role))) return null;
     const r = await db.query(
-        `SELECT UPPER(TRIM(e.zona)) AS zona
+        `SELECT e.id_zona
          FROM usuarios u JOIN empleados e ON e.id_empleado = u.id_empleado
          WHERE u.id_usuario = $1`,
         [id_usuario]
     );
-    const zona = ZONA_NUMERO[r.rows[0]?.zona];
+    const zona = Number(r.rows[0]?.id_zona);
     if (!zona) {
-        console.warn(`[alcance] Usuario ${id_usuario} sin zona válida en su empleado: no verá producción.`);
-        return 0; // ninguna finca tiene zona 0
+        console.warn(`[alcance] Usuario ${id_usuario} sin zona en su empleado: no verá producción.`);
+        return 0; // ninguna finca ni cámara tiene zona 0
     }
     return zona;
 };
