@@ -1,4 +1,5 @@
 import { db } from "../database/connection.database.js";
+import { zonaActual } from "../utils/contextoZona.js";
 
 // ============================================================================
 // RECEPCIONES
@@ -43,9 +44,11 @@ import { db } from "../database/connection.database.js";
 //   completa no admite más recepciones hasta que el coordinador la reabra
 //   (trg_proteger_linea_cerrada).
 //
-// ALCANCE POR CÁMARA
+// ALCANCE POR CÁMARA Y ZONA
 //   Los modelos reciben req.camaras y filtran por r.id_camara: la cámara
 //   donde se recibió de verdad, que puede diferir de la planeada.
+//   Además se filtra por la zona de la finca contra la del usuario
+//   (utils/contextoZona.js). Admin, gerente y analista ven todas.
 // ============================================================================
 
 const SELECT_RECEPCION = `
@@ -127,6 +130,7 @@ const getRecepciones = async (
                OR p.codigo_lote ILIKE '%' || $7 || '%'
                OR f.nombre ILIKE '%' || $7 || '%'
                OR cc.cliente ILIKE '%' || $7 || '%')
+          AND ($8::INT IS NULL OR f.zona = $8)
         ORDER BY r.fecha_recepcion DESC, r.hora_recepcion DESC, r.id_recepcion DESC
         `,
         [
@@ -136,18 +140,20 @@ const getRecepciones = async (
             fecha_desde,
             fecha_hasta,
             camaras,
-            buscar
+            buscar,
+            zonaActual()
         ]
     );
     return result.rows;
 };
 
-// Una recepción por id, SIN filtrar alcance.
+// Una recepción por id, SIN filtrar alcance por cámara.
 // El controller compara después para distinguir 404 de 403.
+// La de otra zona se trata como inexistente.
 const getRecepcionById = async (id_recepcion) => {
     const result = await db.query(
-        `${SELECT_RECEPCION} WHERE r.id_recepcion = $1`,
-        [id_recepcion]
+        `${SELECT_RECEPCION} WHERE r.id_recepcion = $1 AND ($2::INT IS NULL OR f.zona = $2)`,
+        [id_recepcion, zonaActual()]
     );
     return result.rows[0];
 };
@@ -164,8 +170,8 @@ const getRecepcionById = async (id_recepcion) => {
 //     'parcial'    ya llegó algo, falta confirmar
 //     'completa'   confirmada como completa (cerrada)
 //
-// Solo producción CON cámara asignada: lo que el coordinador no asignó no
-// pasa por preenfrío y no se espera en el andén.
+// Solo producción CON cámara asignada: lo que el coordinador no asignó sale
+// directo de finca y no se espera en el andén.
 //
 // solo_pendientes: oculta las líneas confirmadas. Antes se filtraba por
 // tarimas_pendientes > 0, que escondía las líneas a granel (0 tarimas) y
@@ -210,9 +216,13 @@ const getEsperadas = async (
           AND ($2::INT IS NULL OR v.id_camara = $2)
           AND ($3::INT[] IS NULL OR v.id_camara = ANY($3))
           AND ($4::BOOLEAN IS FALSE OR c.id_cierre IS NULL)
+          AND ($5::INT IS NULL OR EXISTS (
+              SELECT 1 FROM produccion pz JOIN fincas fz ON fz.id_finca = pz.id_finca
+              WHERE pz.id_produccion = v.id_produccion AND fz.zona = $5
+          ))
         ORDER BY v.fecha_empaque, v.codigo_lote, v.codigo_sku, v.id_produccion
         `,
-        [semana, id_camara, camaras, solo_pendientes]
+        [semana, id_camara, camaras, solo_pendientes, zonaActual()]
     );
     return result.rows;
 };
@@ -420,6 +430,7 @@ const getDisponibilidad = async (id_camara, ejecutor = db) => {
 
 // Líneas a recibir, bloqueadas para que dos operativos no capturen la misma
 // a la vez. Trae lo ya recibido y si hay una confirmación vigente.
+// Las de otra zona no se regresan: el controller las trata como inexistentes.
 const getLineasParaRecibir = async (ejecutor, ids) => {
     const result = await ejecutor.query(
         `
@@ -443,11 +454,13 @@ const getLineasParaRecibir = async (ejecutor, ids) => {
                                 AS id_cierre_vigente
         FROM produccion p
         JOIN sku_pt s        ON s.id_sku      = p.id_sku
+        JOIN fincas f        ON f.id_finca    = p.id_finca
         LEFT JOIN camaras cam ON cam.id_camara = p.id_camara
         WHERE p.id_produccion = ANY($1::INT[])
+          AND ($2::INT IS NULL OR f.zona = $2)
         FOR UPDATE OF p
         `,
-        [ids]
+        [ids, zonaActual()]
     );
     return result.rows;
 };
@@ -508,6 +521,7 @@ const marcarNoLlego = async (ejecutor, { id_produccion, fecha_cierre, id_camara,
 // ============================================================================
 // ALERTAS PARA EL COORDINADOR
 // ============================================================================
+
 const SELECT_ALERTA = `
     SELECT
         c.*,
@@ -558,10 +572,11 @@ const getAlertas = async ({ estado = null } = {}, camaras = null) => {
         WHERE c.alerta_estado <> 0
           AND ($1::INT IS NULL OR c.alerta_estado = $1)
           AND ($2::INT[] IS NULL OR COALESCE(c.id_camara, p.id_camara) = ANY($2))
+          AND ($3::INT IS NULL OR f.zona = $3)
         ORDER BY c.alerta_estado, c.fecha_hora DESC
         LIMIT 500
         `,
-        [estado, camaras]
+        [estado, camaras, zonaActual()]
     );
     return result.rows;
 };
@@ -575,15 +590,20 @@ const getResumenAlertas = async (camaras = null) => {
             COUNT(*) FILTER (WHERE c.alerta_estado = 1 AND c.tipo_cierre = 2)::INT AS no_llego
         FROM recepciones_cierres c
         JOIN produccion p ON p.id_produccion = c.id_produccion
+        JOIN fincas f     ON f.id_finca      = p.id_finca
         WHERE ($1::INT[] IS NULL OR COALESCE(c.id_camara, p.id_camara) = ANY($1))
+          AND ($2::INT IS NULL OR f.zona = $2)
         `,
-        [camaras]
+        [camaras, zonaActual()]
     );
     return result.rows[0];
 };
 
 const getCierreById = async (id_cierre) => {
-    const result = await db.query(`${SELECT_ALERTA} WHERE c.id_cierre = $1`, [id_cierre]);
+    const result = await db.query(
+        `${SELECT_ALERTA} WHERE c.id_cierre = $1 AND ($2::INT IS NULL OR f.zona = $2)`,
+        [id_cierre, zonaActual()]
+    );
     return result.rows[0];
 };
 

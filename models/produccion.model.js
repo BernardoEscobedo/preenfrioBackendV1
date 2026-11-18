@@ -1,4 +1,5 @@
 import { db } from "../database/connection.database.js";
+import { zonaActual, veSinCamara } from "../utils/contextoZona.js";
 
 // ============================================================================
 // PRODUCCIÓN
@@ -15,11 +16,15 @@ import { db } from "../database/connection.database.js";
 //       null   -> sin restricción (Admin / Coordinador)
 //       [1,2]  -> solo esas cámaras (Supervisor / Operativo)
 //
-//   SOBRE LAS PRODUCCIONES SIN CÁMARA (id_camara NULL = CEDA directo)
-//   Para un usuario con alcance limitado se EXCLUYEN. No es un descuido:
-//   esa fruta no pasa por ningún preenfrío, así que nunca va a tocar su
-//   operación. Mostrársela solo ensuciaría su pantalla de recepciones con
-//   filas que jamás va a recibir. Admin y Coordinador sí las ven.
+//   SOBRE LAS PRODUCCIONES SIN CÁMARA (id_camara NULL = directo de finca)
+//   Para supervisores y operativos se EXCLUYEN: esa fruta no pasa por su
+//   cámara. Los coordinadores de transporte SÍ las ven (las asignan ellos),
+//   pero solo las de su zona.
+//
+// ZONA (v3)
+//   Además de las cámaras, cada usuario ve solo la producción de fincas de
+//   su zona (fincas.zona contra empleados.zona). Admin, gerente y analista
+//   ven todas. La zona sale de utils/contextoZona.js (la pone cargarAlcance).
 //
 // EL CÓDIGO DE LOTE SE GENERA EN LA BD
 //   No se arma en JavaScript: se llama a fn_generar_lote() dentro del mismo
@@ -67,7 +72,7 @@ const SELECT_PRODUCCION = `
         cc.acronimo         AS acronimo_cc,
         cam.nombre_camara,
         cam.tipo_camara,
-        -- NULL en id_camara significa CEDA directo: no pasa por preenfrío
+        -- NULL en id_camara significa directo de finca: no pasa por cámara
         CASE WHEN p.id_camara IS NOT NULL THEN TRUE ELSE FALSE END AS se_preenfria,
         CASE p.estado
             WHEN 0 THEN 'Cancelada'
@@ -104,10 +109,9 @@ const SELECT_PRODUCCION = `
 // parámetro llega NULL la condición se cumple siempre y la misma query
 // sirve para todos los casos.
 //
-// El filtro de alcance lleva una condición extra a las de los catálogos:
-//   ($8::INT[] IS NULL OR p.id_camara = ANY($8))
-// Al comparar con = ANY, las filas con id_camara NULL quedan fuera
-// automáticamente, que es justo lo que se busca para el alcance limitado.
+// Alcance por cámara ($8): con = ANY, las filas sin cámara quedan fuera,
+// salvo que el usuario vea las sin cámara de su zona ($11, coordinadores de
+// transporte). Zona ($10): siempre por la finca.
 const getProduccion = async (
     {
         semana = null,
@@ -131,12 +135,14 @@ const getProduccion = async (
           AND ($5::INT IS NULL OR p.id_cc = $5)
           AND ($6::DATE IS NULL OR p.fecha_empaque >= $6)
           AND ($7::DATE IS NULL OR p.fecha_empaque <= $7)
-          AND ($8::INT[] IS NULL OR p.id_camara = ANY($8))
+          AND ($8::INT[] IS NULL OR p.id_camara = ANY($8)
+               OR (p.id_camara IS NULL AND $11::BOOLEAN))
           AND ($9::TEXT IS NULL
                OR p.codigo_lote ILIKE '%' || $9 || '%'
                OR f.nombre ILIKE '%' || $9 || '%'
                OR cc.cliente ILIKE '%' || $9 || '%'
                OR cc.acronimo ILIKE '%' || $9 || '%')
+          AND ($10::INT IS NULL OR f.zona = $10)
         ORDER BY p.fecha_empaque DESC, p.id_produccion DESC
         `,
         [
@@ -148,20 +154,23 @@ const getProduccion = async (
             fecha_desde,
             fecha_hasta,
             camaras,
-            buscar
+            buscar,
+            zonaActual(),
+            veSinCamara()
         ]
     );
     return result.rows;
 };
 
-// Una producción por id, SIN filtrar por alcance.
+// Una producción por id, SIN filtrar por cámara.
 // El controller compara el resultado después, para poder distinguir entre
 // "no existe" (404) y "existe pero no es de tu planta" (403). Es el mismo
 // criterio que usa camaras.model.js.
+// La ZONA sí se filtra: la producción de otra zona se trata como inexistente.
 const getProduccionById = async (id_produccion) => {
     const result = await db.query(
-        `${SELECT_PRODUCCION} WHERE p.id_produccion = $1`,
-        [id_produccion]
+        `${SELECT_PRODUCCION} WHERE p.id_produccion = $1 AND ($2::INT IS NULL OR f.zona = $2)`,
+        [id_produccion, zonaActual()]
     );
     return result.rows[0];
 };
@@ -316,7 +325,7 @@ const updateProduccion = async (
 // espacio. Obligar a reenviar las quince columnas para cambiar una sola
 // invitaba a errores de captura.
 //
-// Admite NULL para marcar "va directo a CEDA, sin preenfrío".
+// Admite NULL para marcar "directo de finca, sin cámara".
 const reasignarCamara = async (id_produccion, id_camara) => {
     const result = await db.query(
         `
@@ -397,8 +406,8 @@ const getDependencias = async (id_produccion) => {
 // ----------------------------------------------------------------------------
 // Resumen por semana — encabezado del dashboard de planeación
 // ----------------------------------------------------------------------------
-// Respeta el alcance: un supervisor ve el resumen de SU planta, no el de
-// toda la empresa.
+// Respeta el alcance y la zona: un supervisor ve el resumen de SU planta, y
+// un coordinador de Colima solo el de Colima.
 const getResumenSemana = async (semana, camaras = null) => {
     const result = await db.query(
         `
@@ -414,12 +423,15 @@ const getResumenSemana = async (semana, camaras = null) => {
             COUNT(*) FILTER (WHERE p.id_camara IS NULL AND p.estado <> 0)
                                               AS sin_preenfrio
         FROM produccion p
+        JOIN fincas f ON f.id_finca = p.id_finca
         WHERE ($1::INT IS NULL OR p.semana = $1)
-          AND ($2::INT[] IS NULL OR p.id_camara = ANY($2))
+          AND ($2::INT[] IS NULL OR p.id_camara = ANY($2)
+               OR (p.id_camara IS NULL AND $4::BOOLEAN))
+          AND ($3::INT IS NULL OR f.zona = $3)
         GROUP BY p.semana
         ORDER BY p.semana DESC
         `,
-        [semana, camaras]
+        [semana, camaras, zonaActual(), veSinCamara()]
     );
     return result.rows;
 };

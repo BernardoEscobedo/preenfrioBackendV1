@@ -1,4 +1,5 @@
 import { db } from "../database/connection.database.js";
+import { zonaActual } from "../utils/contextoZona.js";
 
 // ============================================================================
 // DESPACHO POR TARIMA DE BLOQUE Y DIRECTO DE FINCA
@@ -7,9 +8,12 @@ import { db } from "../database/connection.database.js";
 //
 //   · TARIMA de bloque (origen 1): la tarima física armada en una cámara,
 //     completa, media o mixta. Nunca por bloque completo ni cajas sueltas.
-//   · DIRECTO de finca (origen 2): producción sin preenfrío asignado (CEDA).
-//     Nunca entra a cámara; se despacha por cajas contra lo planeado y se
-//     puede repartir en varios camiones.
+//   · DIRECTO de finca (origen 2): producción sin cámara asignada. Nunca
+//     entra a cámara; se despacha por cajas contra lo planeado y se puede
+//     repartir en varios camiones.
+//
+// ZONA: todo se filtra además por la zona de la finca contra la del usuario
+// (utils/contextoZona.js). Admin, gerente y analista ven todas.
 //
 // Las consultas de escritura reciben el CLIENTE de la transacción del
 // despacho completo.
@@ -17,11 +21,19 @@ import { db } from "../database/connection.database.js";
 
 const zona = () => process.env.ZONA_HORARIA || "America/Mexico_City";
 
+// Condición de zona sobre una producción (alias pz/fz para no chocar)
+const ZONA_PRODUCCION = (columnaProduccion, param) => `
+    ($${param}::INT IS NULL OR EXISTS (
+        SELECT 1 FROM produccion pz JOIN fincas fz ON fz.id_finca = pz.id_finca
+        WHERE pz.id_produccion = ${columnaProduccion} AND fz.zona = $${param}
+    ))`;
+
 // ----------------------------------------------------------------------------
 // Tarimas disponibles para despachar
 // ----------------------------------------------------------------------------
 // Tarimas activas de bloques armados en las cámaras del alcance. Por defecto
 // solo los bloques que tienen al menos una tarima con fruta del cliente.
+// Zona: la tarima debe llevar fruta de fincas de la zona del usuario.
 const getTarimasDisponibles = async (id_cc, todos, camaras = null) =>
     (await db.query(
         `
@@ -53,7 +65,8 @@ const getTarimasDisponibles = async (id_cc, todos, camaras = null) =>
                 ) ORDER BY d.cantidad_cajas DESC, d.id_detalle) AS lotes,
                 SUM(d.cantidad_cajas) AS cajas,
                 MIN(p.fecha_empaque) AS fecha_empaque,
-                BOOL_OR(p.id_cc = $1) AS del_cliente
+                BOOL_OR(p.id_cc = $1) AS del_cliente,
+                BOOL_OR($5::INT IS NULL OR f.zona = $5) AS de_la_zona
             FROM bloques_tarimas_detalle d
             JOIN produccion p          ON p.id_produccion = d.id_produccion
             LEFT JOIN sku_pt s         ON s.id_sku        = p.id_sku
@@ -68,6 +81,7 @@ const getTarimasDisponibles = async (id_cc, todos, camaras = null) =>
             ORDER BY p.fecha_hora DESC, p.id_pulpeo DESC LIMIT 1
         ) up ON TRUE
         WHERE t.estado = 1 AND b.estado = 1 AND c.estado = 1
+          AND l.de_la_zona
           AND ($3::INT[] IS NULL OR t.id_camara = ANY($3))
           AND (
               $2::BOOLEAN
@@ -80,7 +94,7 @@ const getTarimasDisponibles = async (id_cc, todos, camaras = null) =>
           )
         ORDER BY l.fecha_empaque NULLS LAST, b.codigo_bloque, t.posicion
         `,
-        [id_cc, todos, camaras, zona()]
+        [id_cc, todos, camaras, zona(), zonaActual()]
     )).rows;
 
 // Fruta del cliente en cámara que NO está armada en bloques (no debería
@@ -89,11 +103,12 @@ const getSinBloque = async (id_cc, camaras = null) =>
     (await db.query(
         `
         WITH inv AS (
-            SELECT id_camara, id_produccion, SUM(cajas_disponibles)::INT AS cajas
-            FROM vw_inventario_disponible
-            WHERE id_cc = $1 AND id_produccion IS NOT NULL
-              AND ($2::INT[] IS NULL OR id_camara = ANY($2))
-            GROUP BY id_camara, id_produccion
+            SELECT v.id_camara, v.id_produccion, SUM(v.cajas_disponibles)::INT AS cajas
+            FROM vw_inventario_disponible v
+            WHERE v.id_cc = $1 AND v.id_produccion IS NOT NULL
+              AND ($2::INT[] IS NULL OR v.id_camara = ANY($2))
+              AND ${ZONA_PRODUCCION("v.id_produccion", 3)}
+            GROUP BY v.id_camara, v.id_produccion
         ),
         blo AS (
             SELECT t.id_camara, d.id_produccion, SUM(d.cantidad_cajas)::INT AS cajas
@@ -109,40 +124,43 @@ const getSinBloque = async (id_cc, camaras = null) =>
         LEFT JOIN blo ON blo.id_camara = inv.id_camara AND blo.id_produccion = inv.id_produccion
         WHERE inv.cajas - COALESCE(blo.cajas, 0) > 0
         `,
-        [id_cc, camaras]
+        [id_cc, camaras, zonaActual()]
     )).rows[0];
 
 // ----------------------------------------------------------------------------
-// Directo de finca (sin preenfrío)
+// Directo de finca (sin cámara)
 // ----------------------------------------------------------------------------
-// Producción sin preenfrío con cajas pendientes de despachar. Por defecto
-// solo la del cliente; con "todos", la de cualquier cliente.
+// Producción sin cámara con cajas pendientes de despachar. Por defecto solo
+// la del cliente; con "todos", la de cualquier cliente. Siempre de la zona.
 const getDirectoDisponible = async (id_cc, todos) =>
     (await db.query(
         `
-        SELECT *, (id_cc IS DISTINCT FROM $1) AS de_otro_cliente
-        FROM vw_produccion_directa
-        WHERE cajas_pendientes > 0
-          AND ($2::BOOLEAN OR id_cc = $1)
-        ORDER BY (id_cc IS DISTINCT FROM $1), fecha_empaque, codigo_lote
+        SELECT v.*, (v.id_cc IS DISTINCT FROM $1) AS de_otro_cliente
+        FROM vw_produccion_directa v
+        WHERE v.cajas_pendientes > 0
+          AND ($2::BOOLEAN OR v.id_cc = $1)
+          AND ${ZONA_PRODUCCION("v.id_produccion", 3)}
+        ORDER BY (v.id_cc IS DISTINCT FROM $1), v.fecha_empaque, v.codigo_lote
         `,
-        [id_cc, todos]
+        [id_cc, todos, zonaActual()]
     )).rows;
 
 // Destinos que tienen fruta directa pendiente (para el paso 1 del asistente)
 const getClientesDirecto = async () =>
     (await db.query(
         `
-        SELECT id_cc, cliente, cedis, acronimo_cc,
-               COUNT(*)::INT              AS procesos,
-               SUM(tarimas_pendientes)::INT AS tarimas_disponibles,
-               SUM(cajas_pendientes)::INT   AS cajas_disponibles,
-               MIN(fecha_entrega)         AS fecha_entrega_proxima
-        FROM vw_produccion_directa
-        WHERE cajas_pendientes > 0 AND id_cc IS NOT NULL
-        GROUP BY id_cc, cliente, cedis, acronimo_cc
-        ORDER BY MIN(fecha_entrega) NULLS LAST, cliente, cedis
-        `
+        SELECT v.id_cc, v.cliente, v.cedis, v.acronimo_cc,
+               COUNT(*)::INT                  AS procesos,
+               SUM(v.tarimas_pendientes)::INT AS tarimas_disponibles,
+               SUM(v.cajas_pendientes)::INT   AS cajas_disponibles,
+               MIN(v.fecha_entrega)           AS fecha_entrega_proxima
+        FROM vw_produccion_directa v
+        WHERE v.cajas_pendientes > 0 AND v.id_cc IS NOT NULL
+          AND ${ZONA_PRODUCCION("v.id_produccion", 1)}
+        GROUP BY v.id_cc, v.cliente, v.cedis, v.acronimo_cc
+        ORDER BY MIN(v.fecha_entrega) NULLS LAST, v.cliente, v.cedis
+        `,
+        [zonaActual()]
     )).rows;
 
 // ----------------------------------------------------------------------------
@@ -195,7 +213,8 @@ const getOcupacionesLote = async (c, id_camara, id_produccion) =>
         [id_camara, id_produccion]
     )).rows;
 
-// Producción directa elegida, bloqueada, con lo pendiente
+// Producción directa elegida, bloqueada, con lo pendiente.
+// La de otra zona no se regresa: el controller la trata como inexistente.
 const bloquearDirectas = async (c, ids) =>
     (await c.query(
         `
@@ -205,12 +224,14 @@ const bloquearDirectas = async (c, ids) =>
                COALESCE((SELECT SUM(dd.cantidad_cajas) FROM despachos_detalle dd
                           WHERE dd.id_produccion = p.id_produccion AND dd.origen = 2), 0)::INT AS cajas_despachadas
         FROM produccion p
+        JOIN fincas f ON f.id_finca = p.id_finca
         LEFT JOIN cedis_cliente cc ON cc.id_cc = p.id_cc
         WHERE p.id_produccion = ANY($1::INT[])
+          AND ($2::INT IS NULL OR f.zona = $2)
         ORDER BY p.id_produccion
         FOR UPDATE OF p
         `,
-        [ids]
+        [ids, zonaActual()]
     )).rows;
 
 // Línea directa: sin montón ni cámara. El trigger valida lo pendiente.

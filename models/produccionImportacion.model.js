@@ -1,4 +1,5 @@
 import { db } from "../database/connection.database.js";
+import { zonaActual } from "../utils/contextoZona.js";
 
 // ============================================================================
 // PRODUCCIÓN · IMPORTACIÓN DESDE EXCEL Y ASIGNACIÓN DE PREENFRÍO
@@ -9,6 +10,9 @@ import { db } from "../database/connection.database.js";
 //
 // La producción se importa con id_camara NULL. El coordinador la asigna a un
 // preenfrío o a una conservación; lo que no se asigna sale directo de finca.
+//
+// ZONA: la producción sin cámara se filtra por la zona del usuario
+// (fincas.zona contra empleados.zona). Admin, gerente y analista ven todas.
 // ============================================================================
 
 // ----------------------------------------------------------------------------
@@ -151,10 +155,11 @@ const insertarFilas = async (ejecutor, filas, id_importacion) => {
 };
 
 // ----------------------------------------------------------------------------
-// Producción sin preenfrío asignado
+// Producción sin cámara asignada
 // ----------------------------------------------------------------------------
 // Filtros opcionales: semana y fecha de empaque (el coordinador trabaja
 // por día). Se excluye lo que ya tiene recepciones: esa fruta ya llegó.
+// Solo la de la zona del usuario.
 const getSinCamara = async ({ semana = null, fecha_empaque = null } = {}) => {
     const result = await db.query(
         `SELECT p.id_produccion, p.semana, p.codigo_lote, p.fecha_empaque,
@@ -172,12 +177,13 @@ const getSinCamara = async ({ semana = null, fecha_empaque = null } = {}) => {
          WHERE p.id_camara IS NULL AND p.estado <> 0
            AND ($1::INT  IS NULL OR p.semana = $1)
            AND ($2::DATE IS NULL OR p.fecha_empaque = $2)
+           AND ($3::INT  IS NULL OR f.zona = $3)
            AND NOT EXISTS (
                SELECT 1 FROM recepciones r
                WHERE r.id_produccion = p.id_produccion AND r.estado = 1
            )
          ORDER BY p.fecha_empaque, p.fecha_entrega NULLS LAST, p.id_produccion`,
-        [semana, fecha_empaque]
+        [semana, fecha_empaque, zonaActual()]
     );
     return result.rows;
 };
@@ -205,10 +211,12 @@ const getCamaraById = async (ejecutor, id_camara) => {
     return result.rows[0];
 };
 
-// Filas a asignar, bloqueadas para que nadie las cambie a la vez
+// Filas a asignar, bloqueadas para que nadie las cambie a la vez.
+// Trae la zona de la finca para validar que sean de la zona del usuario.
 const getParaAsignar = async (ejecutor, ids) => {
     const result = await ejecutor.query(
         `SELECT p.id_produccion, p.codigo_lote, p.estado, p.id_camara, p.estiba_pallets,
+                (SELECT f.zona FROM fincas f WHERE f.id_finca = p.id_finca) AS zona,
                 (SELECT COUNT(*) FROM recepciones r
                   WHERE r.id_produccion = p.id_produccion AND r.estado = 1)::INT AS recepciones
          FROM produccion p
@@ -216,7 +224,9 @@ const getParaAsignar = async (ejecutor, ids) => {
          FOR UPDATE`,
         [ids]
     );
-    return result.rows;
+    // Lo que no es de la zona del usuario se trata como inexistente
+    const zona = zonaActual();
+    return zona === null ? result.rows : result.rows.filter((r) => Number(r.zona) === zona);
 };
 
 const asignarCamara = async (ejecutor, ids, id_camara) => {
