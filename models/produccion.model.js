@@ -19,7 +19,8 @@ import { zonaActual, veSinCamara } from "../utils/contextoZona.js";
 //
 // ZONA (v3)
 //   produccion.id_zona → zonas. NO se captura: la pone el trigger
-//   trg_produccion_zona desde la finca (y llena "region" con el nombre).
+//   trg_produccion_zona desde la finca. "region" ya no es columna: se
+//   devuelve como alias del nombre de la zona para no tocar el frontend.
 //   Cada usuario ve solo la producción de su zona (contra empleados.id_zona).
 //   Admin, gerente y analista ven todas. La zona sale de
 //   utils/contextoZona.js (la pone cargarAlcance).
@@ -47,6 +48,7 @@ const SELECT_PRODUCCION = `
         f.org_inv_nombre,
         p.id_zona           AS zona,
         COALESCE(z.nombre, 'SIN ZONA') AS zona_nombre,
+        z.nombre            AS region,
         pr.codigo_productor,
         pr.nombre           AS nombre_productor,
         s.codigo_sku,
@@ -157,12 +159,10 @@ const getProduccionById = async (id_produccion) => {
 // ----------------------------------------------------------------------------
 // Alta
 // ----------------------------------------------------------------------------
-// El codigo_lote se calcula dentro del propio INSERT. id_zona y region los
-// pone trg_produccion_zona desde la finca: lo que mande el formulario en
-// "region" se ignora.
+// El codigo_lote se calcula dentro del propio INSERT. id_zona lo pone
+// trg_produccion_zona desde la finca (la columna "region" ya no existe).
 const createProduccion = async ({
     semana,
-    region,
     id_finca,
     id_productor,
     fecha_empaque,
@@ -178,29 +178,28 @@ const createProduccion = async ({
     const result = await db.query(
         `
         INSERT INTO produccion (
-            semana, region, id_finca, id_productor, fecha_empaque,
+            semana, id_finca, id_productor, fecha_empaque,
             transito, fecha_entrega, id_cc, id_sku,
             cajas_procesadas, estiba_pallets, comentarios,
             id_camara, codigo_lote
         )
         SELECT
-            $1, $2, $3, $4, $5,
-            $6, $7, $8, $9,
-            $10, $11, $12,
-            $13,
+            $1, $2, $3, $4,
+            $5, $6, $7, $8,
+            $9, $10, $11,
+            $12,
             fn_generar_lote(f.zona, pr.codigo_productor, f.codigo_finca,
-                            $1, $5, s.turno)
+                            $1, $4, s.turno)
         FROM fincas f
         CROSS JOIN productores pr
         CROSS JOIN sku_pt s
-        WHERE f.id_finca = $3
-          AND pr.id_productor = $4
-          AND s.id_sku = $9
+        WHERE f.id_finca = $2
+          AND pr.id_productor = $3
+          AND s.id_sku = $8
         RETURNING *
         `,
         [
             semana,
-            region,
             id_finca,
             id_productor,
             fecha_empaque,
@@ -222,12 +221,11 @@ const createProduccion = async ({
 // ----------------------------------------------------------------------------
 // NO escribe 'estado' (lo mantiene el trigger). El codigo_lote se recalcula
 // porque finca, productor, SKU, semana y fecha son editables. Si cambia la
-// finca, trg_produccion_zona recalcula id_zona y region.
+// finca, trg_produccion_zona recalcula id_zona.
 const updateProduccion = async (
     id_produccion,
     {
         semana,
-        region,
         id_finca,
         id_productor,
         fecha_empaque,
@@ -246,31 +244,29 @@ const updateProduccion = async (
         UPDATE produccion p
         SET
             semana = $2,
-            region = $3,
-            id_finca = $4,
-            id_productor = $5,
-            fecha_empaque = $6,
-            transito = $7,
-            fecha_entrega = $8,
-            id_cc = $9,
-            id_sku = $10,
-            cajas_procesadas = $11,
-            estiba_pallets = $12,
-            comentarios = $13,
-            id_camara = $14,
+            id_finca = $3,
+            id_productor = $4,
+            fecha_empaque = $5,
+            transito = $6,
+            fecha_entrega = $7,
+            id_cc = $8,
+            id_sku = $9,
+            cajas_procesadas = $10,
+            estiba_pallets = $11,
+            comentarios = $12,
+            id_camara = $13,
             codigo_lote = fn_generar_lote(f.zona, pr.codigo_productor,
-                                          f.codigo_finca, $2, $6, s.turno)
+                                          f.codigo_finca, $2, $5, s.turno)
         FROM fincas f, productores pr, sku_pt s
         WHERE p.id_produccion = $1
-          AND f.id_finca = $4
-          AND pr.id_productor = $5
-          AND s.id_sku = $10
+          AND f.id_finca = $3
+          AND pr.id_productor = $4
+          AND s.id_sku = $9
         RETURNING p.*
         `,
         [
             id_produccion,
             semana,
-            region,
             id_finca,
             id_productor,
             fecha_empaque,

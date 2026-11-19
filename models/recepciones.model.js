@@ -532,7 +532,7 @@ const SELECT_ALERTA = `
         p.semana,
         p.fecha_empaque,
         p.fecha_entrega,
-        p.region,
+        z.nombre              AS region,
         p.comentarios         AS comentarios_produccion,
         f.codigo_finca,
         f.nombre              AS nombre_finca,
@@ -557,6 +557,7 @@ const SELECT_ALERTA = `
     JOIN productores   pr  ON pr.id_productor = p.id_productor
     JOIN sku_pt        s   ON s.id_sku        = p.id_sku
     JOIN cedis_cliente cc  ON cc.id_cc        = p.id_cc
+    LEFT JOIN zonas    z   ON z.id_zona       = p.id_zona
     LEFT JOIN camaras  cam ON cam.id_camara   = COALESCE(c.id_camara, p.id_camara)
     LEFT JOIN usuarios u   ON u.id_usuario    = c.id_usuario
     LEFT JOIN empleados e  ON e.id_empleado   = u.id_empleado

@@ -133,18 +133,20 @@ const guardarEquivalencias = async (ejecutor, lista, id_usuario) => {
 };
 
 // Inserta todas las filas en una sola sentencia. id_camara queda NULL.
+// La región del Excel solo se valida contra la finca: id_zona lo pone
+// trg_produccion_zona.
 const insertarFilas = async (ejecutor, filas, id_importacion) => {
     const result = await ejecutor.query(
         `INSERT INTO produccion (
-            semana, region, id_finca, id_productor, fecha_empaque, transito,
+            semana, id_finca, id_productor, fecha_empaque, transito,
             fecha_entrega, id_cc, id_sku, cajas_procesadas, estiba_pallets,
             comentarios, codigo_lote, huella_importacion, id_importacion
          )
-         SELECT x.semana, x.region, x.id_finca, x.id_productor, x.fecha_empaque,
+         SELECT x.semana, x.id_finca, x.id_productor, x.fecha_empaque,
                 x.transito, x.fecha_entrega, x.id_cc, x.id_sku, x.cajas,
                 x.tarimas, x.comentarios, x.codigo_lote, x.huella, $2
          FROM jsonb_to_recordset($1::jsonb) AS x(
-            semana INT, region VARCHAR, id_finca INT, id_productor INT,
+            semana INT, id_finca INT, id_productor INT,
             fecha_empaque DATE, transito INT, fecha_entrega DATE, id_cc INT,
             id_sku INT, cajas INT, tarimas INT, comentarios VARCHAR,
             codigo_lote VARCHAR, huella VARCHAR

@@ -37,7 +37,6 @@ const esEnteroNoNegativo = (n) => Number.isInteger(n) && n >= 0;
 export const validarProduccion = (req, res, next) => {
     const {
         semana,
-        region,
         id_finca,
         id_productor,
         fecha_empaque,
@@ -214,12 +213,6 @@ export const validarProduccion = (req, res, next) => {
     }
 
     // ---- Campos de texto ----
-    if (region && String(region).length > 60) {
-        return res.status(400).json({
-            error: 'El campo "region" no puede exceder 60 caracteres'
-        });
-    }
-
     if (comentarios && String(comentarios).length > 250) {
         return res.status(400).json({
             error: 'El campo "comentarios" no puede exceder 250 caracteres'
@@ -229,7 +222,8 @@ export const validarProduccion = (req, res, next) => {
     // ---- Normalización ----
     req.body.semana = semanaNum;
     req.body.fecha_empaque = fechaEmpaque;
-    req.body.region = region ? String(region).trim().toUpperCase() : null;
+    // "region" ya no se guarda: la zona sale de la finca (trg_produccion_zona)
+    delete req.body.region;
     req.body.id_finca = Number(id_finca);
     req.body.id_productor = Number(id_productor);
     req.body.id_cc = Number(id_cc);

@@ -50,7 +50,6 @@ const router = Router();
 // los actuales. Sin esto, id_camara pasaba a NULL (CEDA directo) y
 // fecha_entrega se perdía.
 const CAMPOS_OPCIONALES = [
-    "region",
     "transito",
     "fecha_entrega",
     "comentarios",
