@@ -2,57 +2,29 @@ import "dotenv/config";
 
 import express from "express";
 import cors from "cors";
-
-// La conexión se importa por su efecto: al cargarse prueba la BD y avisa
-// en consola si algo anda mal.
 import "./database/connection.database.js";
-
 import { sharepointConfigurado } from "./utils/sharepoint.js";
-
-// ---- Bloques 1 y 2 · Seguridad, personal e infraestructura fría ----
 import authRouter from "./routes/auth.route.js";
 import empleadosRouter from "./routes/empleados.route.js";
 import usuariosRouter from "./routes/usuarios.route.js";
 import camarasRouter from "./routes/camaras.route.js";
-
-// ---- Bloque 3 · Catálogos de origen y producto ----
 import productoresRouter from "./routes/productores.route.js";
 import fincasRouter from "./routes/fincas.route.js";
 import skuRouter from "./routes/sku.route.js";
-
-// ---- Bloque 4 · Clientes y transporte ----
 import cedisRouter from "./routes/cedis.route.js";
 import transportesRouter from "./routes/transportes.route.js";
-// Catálogos del transporte (etapa 1): un transporte = línea + operador +
-// tractocamión + caja refrigerada
 import lineasFleterasRouter from "./routes/lineasFleteras.route.js";
 import operadoresRouter from "./routes/operadores.route.js";
 import tractocamionesRouter from "./routes/tractocamiones.route.js";
 import cajasRefrigeradasRouter from "./routes/cajasRefrigeradas.route.js";
-
-// ---- Bloque 5 · Producción ----
 import produccionRouter from "./routes/produccion.route.js";
-
-// ---- Bloque 6 · Recepciones ----
 import recepcionesRouter from "./routes/recepciones.route.js";
-
-// ---- Bloque 7 · Ocupaciones y cola ----
 import ocupacionesRouter from "./routes/ocupaciones.route.js";
-
-// ---- Bloque 8 · Movimientos de inventario ----
 import movimientosRouter from "./routes/movimientos.route.js";
-
-// ---- Bloque 9 · Despachos ----
 import despachosRouter from "./routes/despachos.route.js";
-
-// ---- Bloque 10 · Bloques físicos y pulpeos ----
 import bloquesRouter from "./routes/bloques.route.js";
 import pulpeosRouter from "./routes/pulpeos.route.js";
-
-// ---- Bloque 11 · Mantenimientos ----
 import mantenimientosRouter from "./routes/mantenimientos.route.js";
-
-// ---- v3.0 · Evidencias en SharePoint y bajas con historial ----
 import evidenciasRouter from "./routes/evidencias.route.js";
 import bajasRouter from "./routes/bajas.route.js";
 import produccionImportacionRouter from "./routes/produccionImportacion.route.js";
@@ -62,6 +34,7 @@ import temporalesRouter from "./routes/temporales.route.js";
 import packingRouter from "./routes/packing.route.js";
 import zonasRouter from "./routes/zonas.route.js";
 import fletesPlaneadosRouter from "./routes/fletesPlaneados.route.js";
+import tarifasRouter from "./routes/tarifas.route.js";
 
 // ============================================================================
 // VERIFICACIÓN DE ARRANQUE
@@ -109,36 +82,24 @@ app.use(
 app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ extended: true, limit: "10mb" }));
 
-// v3.0: se retiró app.use("/uploads", express.static(...)). Las evidencias
-// ya no viven en disco, y esa carpeta era pública: cualquiera con la URL
-// veía la foto sin sesión.
-
 // ============================================================================
 // RUTAS
 // ============================================================================
 const API = "/api/preenfrio";
 
 app.use(`${API}/auth`, authRouter);
-
-// ---- Bloques 1 y 2 ----
 app.use(`${API}/empleados`, empleadosRouter);
 app.use(`${API}/usuarios`, usuariosRouter);
 app.use(`${API}/camaras`, camarasRouter);
-
-// ---- Bloque 3 · alimentan el código de lote de 15 dígitos ----
 app.use(`${API}/productores`, productoresRouter);
 app.use(`${API}/fincas`, fincasRouter);
 app.use(`${API}/sku`, skuRouter);
-
-// ---- Bloque 4 ----
 app.use(`${API}/cedis`, cedisRouter);
 app.use(`${API}/transportes`, transportesRouter);
 app.use(`${API}/lineas-fleteras`, lineasFleterasRouter);
 app.use(`${API}/operadores`, operadoresRouter);
 app.use(`${API}/tractocamiones`, tractocamionesRouter);
 app.use(`${API}/cajas-refrigeradas`, cajasRefrigeradasRouter);
-
-// ---- Bloques 5 a 11 · operación ----
 app.use(`${API}/produccion`, produccionRouter);
 app.use(`${API}/recepciones`, recepcionesRouter);
 app.use(`${API}/ocupaciones`, ocupacionesRouter);
@@ -153,15 +114,11 @@ app.use(API, middlewareActivarProgramados);
 app.use(`${API}/temporales`, temporalesRouter);
 app.use(`${API}/packing`, packingRouter);
 app.use(`${API}/zonas`, zonasRouter);
-app.use("/api/preenfrio/fletes-planeados", fletesPlaneadosRouter);
+app.use(`${API}/zonas`, fletesPlaneadosRouter);
+app.use(`${API}/tarifas`, tarifasRouter);
 
-// ---- v3.0 ----
-// Fotos y videos de despachos y pulpeos, almacenados en SharePoint
 app.use(`${API}/evidencias`, evidenciasRouter);
-// Bajas de cámaras y empleados + historial (solo admin)
 app.use(`${API}/bajas`, bajasRouter);
-
-// Salud del servicio: verifica que responde sin tocar la BD.
 app.get(`${API}/health`, (req, res) => {
     res.status(200).json({
         estado: "ok",
@@ -182,7 +139,6 @@ app.use((req, res) => {
     });
 });
 
-// Va AL FINAL y con 4 parámetros: Express lo reconoce por la firma.
 app.use((err, req, res, next) => {
     if (err.type === "entity.parse.failed") {
         return res.status(400).json({
