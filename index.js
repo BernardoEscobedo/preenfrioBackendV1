@@ -61,6 +61,7 @@ import { middlewareActivarProgramados, iniciarActivadorProgramados } from "./uti
 import temporalesRouter from "./routes/temporales.route.js";
 import packingRouter from "./routes/packing.route.js";
 import zonasRouter from "./routes/zonas.route.js";
+import fletesPlaneadosRouter from "./routes/fletesPlaneados.route.js";
 
 // ============================================================================
 // VERIFICACIÓN DE ARRANQUE
@@ -152,6 +153,7 @@ app.use(API, middlewareActivarProgramados);
 app.use(`${API}/temporales`, temporalesRouter);
 app.use(`${API}/packing`, packingRouter);
 app.use(`${API}/zonas`, zonasRouter);
+app.use("/api/preenfrio/fletes-planeados", fletesPlaneadosRouter);
 
 // ---- v3.0 ----
 // Fotos y videos de despachos y pulpeos, almacenados en SharePoint
