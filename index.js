@@ -35,6 +35,7 @@ import packingRouter from "./routes/packing.route.js";
 import zonasRouter from "./routes/zonas.route.js";
 import fletesPlaneadosRouter from "./routes/fletesPlaneados.route.js";
 import tarifasRouter from "./routes/tarifas.route.js";
+import motivosRouter from "./routes/motivos.route.js";
 
 // ============================================================================
 // VERIFICACIÓN DE ARRANQUE
@@ -114,8 +115,9 @@ app.use(API, middlewareActivarProgramados);
 app.use(`${API}/temporales`, temporalesRouter);
 app.use(`${API}/packing`, packingRouter);
 app.use(`${API}/zonas`, zonasRouter);
-app.use(`${API}/zonas`, fletesPlaneadosRouter);
+app.use(`${API}/fletes-planeados`, fletesPlaneadosRouter);
 app.use(`${API}/tarifas`, tarifasRouter);
+app.use(`${API}/motivos-desviacion`, motivosRouter);
 
 app.use(`${API}/evidencias`, evidenciasRouter);
 app.use(`${API}/bajas`, bajasRouter);

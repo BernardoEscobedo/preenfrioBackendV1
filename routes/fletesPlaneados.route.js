@@ -7,12 +7,14 @@ import {
     validarFiltrosSinFlete,
     validarFlete
 } from "../middlewares/fletesPlaneados.middleware.js";
-import { verifyToken, verifyCoordinador } from "../middlewares/jwt.middleware.js";
+import { verifyToken } from "../middlewares/jwt.middleware.js";
 import { cargarAlcance } from "../middlewares/alcance.middleware.js";
 
 // ============================================================================
 // FLETES PLANEADOS (BORRADOR) · COLIMA
-// Admin, coordinador de preenfríos y coordinador de transporte Colima.
+// Admin (1), coordinador de preenfríos (2) y coordinador de transporte
+// Colima (6). El permiso lo decide SOLO soloRolesFlete: no se usa
+// verifyCoordinador, que dejaba fuera al coordinador de transporte.
 // cargarAlcance deja la zona del usuario para filtrar (zonaActual()).
 //
 // En tu index:
@@ -21,7 +23,7 @@ import { cargarAlcance } from "../middlewares/alcance.middleware.js";
 // ============================================================================
 
 const router = Router();
-const base = [verifyToken, verifyCoordinador, soloRolesFlete, cargarAlcance];
+const base = [verifyToken, soloRolesFlete, cargarAlcance];
 
 router.get("/catalogos", ...base, c.getCatalogos);
 router.get("/tarifa", ...base, validarTarifa, c.getTarifa);

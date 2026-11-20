@@ -8,9 +8,16 @@ import { zonaActual } from "../utils/contextoZona.js";
 // líneas de producción del mismo CEDIS (produccion.id_flete). Se corrige
 // mientras siga en borrador; al confirmar el despacho se liga a él.
 //
+// TIPO DE UNIDAD: 1 Sencillo · 2 Caja full. La tarifa se busca por zona +
+// CEDIS + unidad (tarifas_rutas.tipo_unidad).
+//
+// VIAJES ADICIONALES (p. ej. LOCAL): fletes TIPO 4 colgados del principal
+// (id_flete_principal), cada uno con su propia OC. Sin tarifa (id_cc NULL)
+// y siempre son desviación "no planeado" → motivos + autorización. Mientras
+// el principal está en borrador, ellos también (estado 5).
+//
 // Presupuesto: lo pone la BD (trg_fletes_despacho, tarifa vigente).
-// Desviación y motivos del BORRADOR: los decide el backend, porque cuentan
-// viaje + gastos adicionales (el trigger no ve fletes_conceptos al insertar).
+// Desviación y motivos del BORRADOR: los decide el backend.
 //
 // ZONA: solo producción de Colima, y además la de la zona del usuario
 // (zonaActual() = null → ve todas).
@@ -40,33 +47,34 @@ const getCatalogos = async () => {
              ORDER BY nivel, nombre`
         ),
         db.query(`SELECT id_padre, id_hijo FROM motivos_relacion`),
-        db.query(`SELECT id_motivo FROM motivos_desviacion WHERE clave = 'fuera_presupuesto'`)
+        db.query(`SELECT id_motivo, clave FROM motivos_desviacion WHERE clave IN ('fuera_presupuesto', 'no_planeado')`)
     ]);
+    const n1PorClave = Object.fromEntries(n1.rows.map((r) => [r.clave, r.id_motivo]));
     return {
         lineas_fleteras: lineas.rows,
         conceptos: conceptos.rows,
         motivos: motivos.rows,
         relaciones: relaciones.rows,
-        id_motivo_fuera_presupuesto: n1.rows[0]?.id_motivo ?? null
+        id_motivo_fuera_presupuesto: n1PorClave.fuera_presupuesto ?? null,
+        id_motivo_no_planeado: n1PorClave.no_planeado ?? null
     };
 };
 
-// Tarifa vigente de Colima a un CEDIS en una fecha
-const getTarifa = async (id_cc, fecha, ejecutor = db) =>
+// Tarifa vigente de Colima a un CEDIS, para un tipo de unidad, en una fecha
+const getTarifa = async (id_cc, fecha, tipo_unidad, ejecutor = db) =>
     (await ejecutor.query(
-        `SELECT id_tarifa, monto
+        `SELECT id_tarifa, monto, tipo_unidad
          FROM tarifas_rutas
-         WHERE id_zona = $1 AND id_cc = $2
+         WHERE id_zona = $1 AND id_cc = $2 AND tipo_unidad = $4
            AND vigente_desde <= $3
            AND (vigente_hasta IS NULL OR vigente_hasta >= $3)
          ORDER BY vigente_desde DESC
          LIMIT 1`,
-        [ZONA_COLIMA, id_cc, fecha]
+        [ZONA_COLIMA, id_cc, fecha, tipo_unidad]
     )).rows[0] ?? null;
 
-const getIdMotivoFueraPresupuesto = async (client) =>
-    (await client.query(`SELECT id_motivo FROM motivos_desviacion WHERE clave = 'fuera_presupuesto'`)).rows[0]
-        ?.id_motivo ?? null;
+const getIdMotivoN1 = async (client, clave) =>
+    (await client.query(`SELECT id_motivo FROM motivos_desviacion WHERE clave = $1`, [clave])).rows[0]?.id_motivo ?? null;
 
 // Hijos de un motivo (vacío = el padre no tiene relaciones → se acepta cualquiera)
 const getHijosMotivo = async (client, id_padre) =>
@@ -140,7 +148,7 @@ const getBorradores = async () =>
     (await db.query(
         `
         SELECT f.id_flete, f.fecha, f.id_cc, cc.cliente, cc.cedis, cc.acronimo AS acronimo_cc,
-               f.id_linea_fletera, lf.razon_social,
+               f.id_linea_fletera, lf.razon_social, f.tipo_unidad,
                f.id_tarifa, f.presupuesto, f.monto_viaje, f.desviacion,
                f.id_motivo_n1, f.id_motivo_n2, f.id_motivo_n3, f.justificacion,
                m2.nombre AS motivo_n2, m3.nombre AS motivo_n3,
@@ -152,6 +160,15 @@ const getBorradores = async () =>
                          FROM fletes_conceptos fc
                          JOIN tarifas_conceptos tc ON tc.id_concepto = fc.id_concepto
                          WHERE fc.id_flete = f.id_flete), '[]'::json) AS conceptos,
+               COALESCE((SELECT json_agg(json_build_object(
+                            'id_flete', a.id_flete, 'id_linea_fletera', a.id_linea_fletera,
+                            'razon_social', la.razon_social, 'tipo_unidad', a.tipo_unidad,
+                            'monto_viaje', a.monto_viaje, 'id_motivo_n2', a.id_motivo_n2,
+                            'id_motivo_n3', a.id_motivo_n3, 'justificacion', a.justificacion)
+                          ORDER BY a.id_flete)
+                         FROM fletes a
+                         JOIN lineas_fleteras la ON la.id_linea_fletera = a.id_linea_fletera
+                         WHERE a.id_flete_principal = f.id_flete AND a.tipo = 4 AND a.estado = $1), '[]'::json) AS adicionales,
                COALESCE((SELECT json_agg(json_build_object(
                             'id_produccion', p.id_produccion, 'codigo_lote', p.codigo_lote,
                             'fecha_empaque', p.fecha_empaque, 'nombre_finca', fi.nombre,
@@ -180,7 +197,7 @@ const bloquearBorrador = async (client, id_flete) =>
     (await client.query(
         `SELECT id_flete, tipo, estado, id_zona, id_cc
          FROM fletes
-         WHERE id_flete = $1 AND ($2::INT IS NULL OR id_zona = $2)
+         WHERE id_flete = $1 AND tipo = 1 AND ($2::INT IS NULL OR id_zona = $2)
          FOR UPDATE`,
         [id_flete, zonaActual()]
     )).rows[0];
@@ -199,32 +216,32 @@ const getConceptosActivos = async (client, ids) =>
         [ids]
     )).rows.map((r) => Number(r.id_concepto));
 
-const lineaFleteraActiva = async (client, id) =>
-    Boolean((await client.query(
-        `SELECT 1 FROM lineas_fleteras WHERE id_linea_fletera = $1 AND estado = 1`,
-        [id]
-    )).rowCount);
+const getLineasFleterasActivas = async (client, ids) =>
+    (await client.query(
+        `SELECT id_linea_fletera FROM lineas_fleteras WHERE estado = 1 AND id_linea_fletera = ANY($1::INT[])`,
+        [ids]
+    )).rows.map((r) => Number(r.id_linea_fletera));
 
 const crearBorrador = async (client, d, id_usuario) =>
     (await client.query(
         `INSERT INTO fletes
-             (tipo, id_zona, id_cc, id_linea_fletera, fecha, monto_viaje,
+             (tipo, id_zona, id_cc, id_linea_fletera, tipo_unidad, fecha, monto_viaje,
               id_motivo_n1, id_motivo_n2, id_motivo_n3, justificacion, estado, id_usuario)
-         VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
          RETURNING id_flete, presupuesto`,
-        [ZONA_COLIMA, d.id_cc, d.id_linea_fletera, d.fecha, d.monto_viaje,
+        [ZONA_COLIMA, d.id_cc, d.id_linea_fletera, d.tipo_unidad, d.fecha, d.monto_viaje,
          d.id_motivo_n1, d.id_motivo_n2, d.id_motivo_n3, d.justificacion, ESTADO_BORRADOR, id_usuario ?? null]
     )).rows[0];
 
 const actualizarBorrador = async (client, id_flete, d, id_usuario) =>
     (await client.query(
         `UPDATE fletes
-         SET id_cc = $2, id_linea_fletera = $3, fecha = $4, monto_viaje = $5,
-             id_motivo_n1 = $6, id_motivo_n2 = $7, id_motivo_n3 = $8,
-             justificacion = $9, id_usuario = $10
-         WHERE id_flete = $1 AND estado = $11
+         SET id_cc = $2, id_linea_fletera = $3, tipo_unidad = $4, fecha = $5, monto_viaje = $6,
+             id_motivo_n1 = $7, id_motivo_n2 = $8, id_motivo_n3 = $9,
+             justificacion = $10, id_usuario = $11
+         WHERE id_flete = $1 AND estado = $12
          RETURNING id_flete, presupuesto`,
-        [id_flete, d.id_cc, d.id_linea_fletera, d.fecha, d.monto_viaje,
+        [id_flete, d.id_cc, d.id_linea_fletera, d.tipo_unidad, d.fecha, d.monto_viaje,
          d.id_motivo_n1, d.id_motivo_n2, d.id_motivo_n3, d.justificacion, id_usuario ?? null, ESTADO_BORRADOR]
     )).rows[0];
 
@@ -237,6 +254,49 @@ const reemplazarConceptos = async (client, id_flete, conceptos) => {
             [id_flete, c.id_concepto, c.monto, c.comentario]
         );
     }
+};
+
+// ----------------------------------------------------------------------------
+// Viajes adicionales (tipo 4) del borrador
+// ----------------------------------------------------------------------------
+const getIdsAdicionales = async (client, id_principal) =>
+    (await client.query(
+        `SELECT id_flete FROM fletes
+         WHERE id_flete_principal = $1 AND tipo = 4 AND estado = $2
+         FOR UPDATE`,
+        [id_principal, ESTADO_BORRADOR]
+    )).rows.map((r) => Number(r.id_flete));
+
+// Sin CEDIS: no lleva tarifa. La zona la hereda del principal (trigger).
+const crearAdicional = async (client, id_principal, fecha, a, id_motivo_n1, id_usuario) =>
+    (await client.query(
+        `INSERT INTO fletes
+             (tipo, id_flete_principal, id_zona, id_linea_fletera, tipo_unidad, fecha, monto_viaje,
+              id_motivo_n1, id_motivo_n2, id_motivo_n3, justificacion, estado, id_usuario)
+         VALUES (4, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+         RETURNING id_flete`,
+        [id_principal, ZONA_COLIMA, a.id_linea_fletera, a.tipo_unidad, fecha, a.monto_viaje,
+         id_motivo_n1, a.id_motivo_n2, a.id_motivo_n3, a.justificacion, ESTADO_BORRADOR, id_usuario ?? null]
+    )).rows[0];
+
+const actualizarAdicional = async (client, id_flete, fecha, a, id_motivo_n1, id_usuario) =>
+    client.query(
+        `UPDATE fletes
+         SET id_linea_fletera = $2, tipo_unidad = $3, fecha = $4, monto_viaje = $5,
+             id_motivo_n1 = $6, id_motivo_n2 = $7, id_motivo_n3 = $8, justificacion = $9, id_usuario = $10
+         WHERE id_flete = $1 AND tipo = 4 AND estado = $11`,
+        [id_flete, a.id_linea_fletera, a.tipo_unidad, fecha, a.monto_viaje,
+         id_motivo_n1, a.id_motivo_n2, a.id_motivo_n3, a.justificacion, id_usuario ?? null, ESTADO_BORRADOR]
+    );
+
+// Un adicional que se quita del borrador se cancela (su OC queda registrada)
+const cancelarAdicionales = async (client, ids, id_usuario) => {
+    if (!ids.length) return;
+    await client.query(
+        `UPDATE fletes SET estado = 0, id_usuario = $2
+         WHERE id_flete = ANY($1::INT[]) AND tipo = 4 AND estado = $3`,
+        [ids, id_usuario ?? null, ESTADO_BORRADOR]
+    );
 };
 
 // Deja ligadas exactamente estas líneas al flete
@@ -255,6 +315,11 @@ const ligarLineas = async (client, id_flete, ids) => {
 const cancelarBorrador = async (client, id_flete, id_usuario) => {
     await client.query(`UPDATE produccion SET id_flete = NULL WHERE id_flete = $1`, [id_flete]);
     await client.query(
+        `UPDATE fletes SET estado = 0, id_usuario = $2
+         WHERE id_flete_principal = $1 AND tipo = 4 AND estado = $3`,
+        [id_flete, id_usuario ?? null, ESTADO_BORRADOR]
+    );
+    await client.query(
         `UPDATE fletes SET estado = 0, id_usuario = $2 WHERE id_flete = $1 AND estado = $3`,
         [id_flete, id_usuario ?? null, ESTADO_BORRADOR]
     );
@@ -263,7 +328,7 @@ const cancelarBorrador = async (client, id_flete, id_usuario) => {
 const fletesPlaneadosModel = {
     getCatalogos,
     getTarifa,
-    getIdMotivoFueraPresupuesto,
+    getIdMotivoN1,
     getHijosMotivo,
     getLineasSinFlete,
     getLineasParaFlete,
@@ -271,10 +336,14 @@ const fletesPlaneadosModel = {
     bloquearBorrador,
     getNivelesMotivos,
     getConceptosActivos,
-    lineaFleteraActiva,
+    getLineasFleterasActivas,
     crearBorrador,
     actualizarBorrador,
     reemplazarConceptos,
+    getIdsAdicionales,
+    crearAdicional,
+    actualizarAdicional,
+    cancelarAdicionales,
     ligarLineas,
     cancelarBorrador
 };

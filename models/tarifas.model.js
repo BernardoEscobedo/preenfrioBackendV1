@@ -4,14 +4,21 @@ import { zonaActual } from "../utils/contextoZona.js";
 // ============================================================================
 // RUTAS Y TARIFAS
 // ============================================================================
-// Una RUTA es zona de origen (zonas) → CEDIS cliente (cedis_cliente).
-// Cada ruta tiene un historial de tarifas por vigencia (tarifas_rutas):
+// Una RUTA es zona de origen (zonas) → CEDIS cliente (cedis_cliente) y se
+// tarifa por TIPO DE UNIDAD (1 Sencillo · 2 Caja full, mismo código que
+// transportes.tipo_unidad). Cada zona + CEDIS + unidad tiene su historial
+// de tarifas por vigencia (tarifas_rutas):
 //   · Nunca se pisa un monto: un cambio de precio cierra la tarifa anterior
 //     (vigente_hasta = día anterior) y abre una nueva.
-//   · Sin traslapes de fechas en la misma ruta.
-//   · Solo una tarifa abierta (vigente_hasta NULL) por ruta (uq_tarifa_vigente).
+//   · Sin traslapes de fechas en la misma ruta y unidad.
+//   · Solo una tarifa abierta (vigente_hasta NULL) por ruta y unidad
+//     (uq_tarifa_vigente).
 //   · Una tarifa que ya usa algún flete no cambia de monto ni de fecha de
 //     inicio: el flete guardó ese presupuesto.
+//
+// Sugerencias (sin-tarifa): por RUTA. Se sugiere un CEDIS solo si no tiene
+// NINGUNA tarifa vigente (ni sencillo ni full). Si ya tiene sencillo y le
+// falta full, no se sugiere.
 //
 // Fechas: se regresan como texto 'AAAA-MM-DD' (to_char) para no arrastrar
 // desfases de zona horaria. "Hoy" es el de la zona de operación.
@@ -26,6 +33,7 @@ const HOY = `(now() AT TIME ZONE $TZ)::date`;
 const SELECT_TARIFA = `
     SELECT t.id_tarifa, t.id_zona, z.nombre AS zona,
            t.id_cc, cc.cliente, cc.cedis, cc.acronimo AS acronimo_cc,
+           t.tipo_unidad,
            t.monto,
            to_char(t.vigente_desde, 'YYYY-MM-DD') AS vigente_desde,
            to_char(t.vigente_hasta, 'YYYY-MM-DD') AS vigente_hasta,
@@ -85,7 +93,7 @@ const listar = async ({ id_zona = null, buscar = null }) =>
                     OR cc.cliente  ILIKE '%' || $3 || '%'
                     OR cc.cedis    ILIKE '%' || $3 || '%'
                     OR z.nombre    ILIKE '%' || $3 || '%')
-             ORDER BY t.id_zona, cc.acronimo, t.vigente_desde DESC`,
+             ORDER BY t.id_zona, cc.acronimo, t.tipo_unidad, t.vigente_desde DESC`,
             4
         ),
         [id_zona, zonaActual(), buscar, zonaHoraria()]
@@ -97,7 +105,8 @@ const getById = async (ejecutor, id) =>
         [id, zonaActual(), zonaHoraria()]
     )).rows[0];
 
-// CEDIS con producción reciente (60 días) de la zona y SIN tarifa vigente hoy
+// Rutas (zona → CEDIS) con producción de los últimos 60 días y SIN ninguna
+// tarifa vigente hoy (de ninguna unidad)
 const getSinTarifa = async ({ id_zona = null }) =>
     (await db.query(
         conTz(
@@ -127,23 +136,24 @@ const getSinTarifa = async ({ id_zona = null }) =>
 // Escritura (siempre dentro de transacción)
 // ----------------------------------------------------------------------------
 
-// Serializa los cambios de una misma ruta (aunque todavía no tenga tarifas)
-const bloquearRuta = (client, id_zona, id_cc) =>
-    client.query(`SELECT pg_advisory_xact_lock(hashtext('tarifa_ruta'), hashtext($1::TEXT || '-' || $2::TEXT))`, [
+// Serializa los cambios de una misma ruta y unidad (aunque no tenga tarifas)
+const bloquearRuta = (client, id_zona, id_cc, tipo_unidad) =>
+    client.query(`SELECT pg_advisory_xact_lock(hashtext('tarifa_ruta'), hashtext($1::TEXT || '-' || $2::TEXT || '-' || $3::TEXT))`, [
         id_zona,
-        id_cc
+        id_cc,
+        tipo_unidad
     ]);
 
-const getTarifasRuta = async (client, id_zona, id_cc) =>
+const getTarifasRuta = async (client, id_zona, id_cc, tipo_unidad) =>
     (await client.query(
         `SELECT id_tarifa, monto,
                 to_char(vigente_desde, 'YYYY-MM-DD') AS vigente_desde,
                 to_char(vigente_hasta, 'YYYY-MM-DD') AS vigente_hasta,
                 (SELECT COUNT(*)::INT FROM fletes f WHERE f.id_tarifa = t.id_tarifa) AS usos
          FROM tarifas_rutas t
-         WHERE id_zona = $1 AND id_cc = $2
+         WHERE id_zona = $1 AND id_cc = $2 AND tipo_unidad = $3
          ORDER BY vigente_desde`,
-        [id_zona, id_cc]
+        [id_zona, id_cc, tipo_unidad]
     )).rows;
 
 // Cierra una tarifa el día anterior a 'desde'
@@ -157,10 +167,10 @@ const cerrarAntesDe = async (client, id_tarifa, desde) =>
 
 const insertar = async (client, d, id_usuario) =>
     (await client.query(
-        `INSERT INTO tarifas_rutas (id_zona, id_cc, monto, vigente_desde, vigente_hasta, observaciones, id_usuario)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+        `INSERT INTO tarifas_rutas (id_zona, id_cc, tipo_unidad, monto, vigente_desde, vigente_hasta, observaciones, id_usuario)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          RETURNING id_tarifa`,
-        [d.id_zona, d.id_cc, d.monto, d.vigente_desde, d.vigente_hasta, d.observaciones, id_usuario ?? null]
+        [d.id_zona, d.id_cc, d.tipo_unidad, d.monto, d.vigente_desde, d.vigente_hasta, d.observaciones, id_usuario ?? null]
     )).rows[0];
 
 const actualizar = async (client, id, d, id_usuario) =>
@@ -176,10 +186,6 @@ const terminar = async (client, id, vigente_hasta) =>
 
 const eliminar = async (client, id) => client.query(`DELETE FROM tarifas_rutas WHERE id_tarifa = $1`, [id]);
 
-const hoy = async (ejecutor = db) =>
-    (await ejecutor.query(`SELECT to_char((now() AT TIME ZONE $1)::date, 'YYYY-MM-DD') AS hoy`, [zonaHoraria()])).rows[0]
-        .hoy;
-
 const tarifasModel = {
     getCatalogos,
     existeZona,
@@ -193,8 +199,7 @@ const tarifasModel = {
     insertar,
     actualizar,
     terminar,
-    eliminar,
-    hoy
+    eliminar
 };
 
 export default tarifasModel;

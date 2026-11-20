@@ -9,9 +9,12 @@
 // Si req.rol no viene, se usa el id_role como respaldo.
 // La zona la limita cargarAlcance (zonaActual()).
 // Los filtros limpios van en req.filtros (Express 5: req.query es de solo lectura).
+//
+// tipo_unidad: 1 Sencillo · 2 Caja full (obligatorio al crear; no se corrige).
 // ============================================================================
 
 const RESPALDO = { 1: "autorizar", 5: "capturar", 6: "capturar", 7: "capturar", 8: "autorizar", 9: "ver" };
+export const TIPOS_UNIDAD = [1, 2];
 
 const permiso = (req) => req.rol?.tarifas ?? RESPALDO[Number(req.id_role)] ?? null;
 
@@ -86,11 +89,13 @@ export const validarNueva = (req, res, next) => {
     const b = req.body ?? {};
     const id_zona = Number(b.id_zona);
     const id_cc = Number(b.id_cc);
+    const tipo_unidad = Number(b.tipo_unidad);
     if (!esId(id_zona)) return res.status(400).json({ error: "Elige la zona de origen" });
     if (!esId(id_cc)) return res.status(400).json({ error: "Elige el CEDIS destino" });
+    if (!TIPOS_UNIDAD.includes(tipo_unidad)) return res.status(400).json({ error: "Elige el tipo de unidad (sencillo o caja full)" });
     const c = limpiarComunes(b);
     if (c.error) return res.status(400).json({ error: c.error });
-    req.body = { id_zona, id_cc, ...c };
+    req.body = { id_zona, id_cc, tipo_unidad, ...c };
     next();
 };
 

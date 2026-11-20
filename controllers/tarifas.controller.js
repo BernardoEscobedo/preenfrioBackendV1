@@ -13,12 +13,15 @@ import { zonaActual } from "../utils/contextoZona.js";
 //   PATCH  /tarifas/:id/terminar               { vigente_hasta } termina la vigencia
 //   DELETE /tarifas/:id                        borrar (solo si ningún flete la usa)
 //
+// Ruta = zona + CEDIS + TIPO DE UNIDAD (1 Sencillo · 2 Caja full).
 // Reglas (ver tarifas.model.js):
 //   · Nueva tarifa con fecha posterior a la última de la ruta: la anterior se
 //     cierra el día previo. Si ya hay una tarifa que empieza en esa fecha o
 //     después, se corrige esa en lugar de crear otra.
-//   · Sin traslapes de vigencia en la misma ruta.
+//   · Sin traslapes de vigencia en la misma ruta y unidad.
 //   · Si algún flete ya la usa: no cambia monto ni fecha de inicio, ni se borra.
+//   · El tipo de unidad no se corrige: si se capturó mal, se borra (si nadie
+//     la usa) o se termina y se captura la correcta.
 // ============================================================================
 
 class ErrorNegocio extends Error {
@@ -31,6 +34,7 @@ const falla = (mensaje, status) => {
     throw new ErrorNegocio(mensaje, status);
 };
 
+const UNIDAD = { 1: "sencillo", 2: "full" };
 const pesos = (v) => Number(v).toLocaleString("es-MX", { style: "currency", currency: "MXN" });
 const fecha = (f) => (f ? `${f.slice(8, 10)}/${f.slice(5, 7)}/${f.slice(0, 4)}` : "sin fin");
 const FIN = "9999-12-31";
@@ -41,7 +45,9 @@ const traslapa = (a, b) => a.vigente_desde <= (b.vigente_hasta ?? FIN) && b.vige
 const responder = (res, error, contexto) => {
     if (error instanceof ErrorNegocio) return res.status(error.status).json({ error: error.message });
     console.error(`Error al ${contexto}:`, error);
-    if (error.code === "23505") return res.status(409).json({ error: "Esa ruta ya tiene una tarifa abierta (sin fecha fin)" });
+    if (error.code === "23505") {
+        return res.status(409).json({ error: "Esa ruta ya tiene una tarifa abierta (sin fecha fin) para ese tipo de unidad" });
+    }
     if (error.code === "23503") return res.status(409).json({ error: "Algún flete usa esa tarifa: no se puede borrar" });
     if (["23514", "P0001"].includes(error.code)) return res.status(409).json({ error: `La BD rechazó el dato: ${error.message}` });
     res.status(500).json({ error: `Error al ${contexto}` });
@@ -70,7 +76,7 @@ const validarZona = (id_zona) => {
 const tomarTarifa = async (client, id) => {
     const t = await m.getById(client, id);
     if (!t) falla("Tarifa no encontrada", 404);
-    await m.bloquearRuta(client, t.id_zona, t.id_cc);
+    await m.bloquearRuta(client, t.id_zona, t.id_cc, t.tipo_unidad);
     return t;
 };
 
@@ -107,13 +113,13 @@ const crear = async (req, res) => {
         const r = await enTransaccion(async (client) => {
             if (!(await m.existeZona(client, d.id_zona))) falla("La zona no existe o está dada de baja");
             if (!(await m.existeCedis(client, d.id_cc))) falla("El CEDIS no existe o está dado de baja");
-            await m.bloquearRuta(client, d.id_zona, d.id_cc);
+            await m.bloquearRuta(client, d.id_zona, d.id_cc, d.tipo_unidad);
 
-            const ruta = await m.getTarifasRuta(client, d.id_zona, d.id_cc);
+            const ruta = await m.getTarifasRuta(client, d.id_zona, d.id_cc, d.tipo_unidad);
             const posterior = ruta.find((t) => t.vigente_desde >= d.vigente_desde);
             if (posterior) {
                 falla(
-                    `Ya hay una tarifa de ${pesos(posterior.monto)} desde el ${fecha(posterior.vigente_desde)}: corrígela en lugar de crear otra`
+                    `Ya hay una tarifa de ${UNIDAD[d.tipo_unidad]} de ${pesos(posterior.monto)} desde el ${fecha(posterior.vigente_desde)}: corrígela en lugar de crear otra`
                 );
             }
 
@@ -121,13 +127,15 @@ const crear = async (req, res) => {
             const anterior = ruta[ruta.length - 1];
             if (anterior && traslapa(anterior, d)) {
                 const cerrada = await m.cerrarAntesDe(client, anterior.id_tarifa, d.vigente_desde);
-                avisos.push(`La tarifa anterior de ${pesos(anterior.monto)} quedó vigente hasta el ${fecha(cerrada.vigente_hasta)}.`);
+                avisos.push(
+                    `La tarifa anterior de ${UNIDAD[d.tipo_unidad]} de ${pesos(anterior.monto)} quedó vigente hasta el ${fecha(cerrada.vigente_hasta)}.`
+                );
             }
 
             const nueva = await m.insertar(client, d, req.id_usuario);
             return { nueva, avisos };
         });
-        res.status(201).json({ mensaje: "Tarifa guardada", id_tarifa: r.nueva.id_tarifa, avisos: r.avisos });
+        res.status(201).json({ mensaje: `Tarifa de ${UNIDAD[d.tipo_unidad]} guardada`, id_tarifa: r.nueva.id_tarifa, avisos: r.avisos });
     } catch (error) {
         responder(res, error, "guardar la tarifa");
     }
@@ -148,12 +156,12 @@ const corregir = async (req, res) => {
                 }
             }
 
-            const otras = (await m.getTarifasRuta(client, t.id_zona, t.id_cc)).filter((o) => o.id_tarifa !== t.id_tarifa);
+            const otras = (await m.getTarifasRuta(client, t.id_zona, t.id_cc, t.tipo_unidad)).filter(
+                (o) => o.id_tarifa !== t.id_tarifa
+            );
             const choca = otras.find((o) => traslapa(o, d));
             if (choca) {
-                falla(
-                    `Se cruza con la tarifa de ${pesos(choca.monto)} (${fecha(choca.vigente_desde)} a ${fecha(choca.vigente_hasta)})`
-                );
+                falla(`Se cruza con la tarifa de ${pesos(choca.monto)} (${fecha(choca.vigente_desde)} a ${fecha(choca.vigente_hasta)})`);
             }
 
             await m.actualizar(client, t.id_tarifa, d, req.id_usuario);
