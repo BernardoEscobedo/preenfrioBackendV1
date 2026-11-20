@@ -38,9 +38,9 @@ const limpiarNombre = (v) => {
     return n.length >= 2 && n.length <= 100 ? n : null;
 };
 
-const limpiarPadres = (v) => {
+const limpiarIds = (v, max) => {
     if (v === undefined || v === null) return [];
-    if (!Array.isArray(v) || v.length > 50) return null;
+    if (!Array.isArray(v) || v.length > max) return null;
     const ids = [...new Set(v.map(Number))];
     return ids.every(esId) ? ids : null;
 };
@@ -51,7 +51,7 @@ export const validarNuevo = (req, res, next) => {
     if (![2, 3].includes(nivel)) return res.status(400).json({ error: "Solo se crean motivos de nivel 2 o 3" });
     const nombre = limpiarNombre(b.nombre);
     if (!nombre) return res.status(400).json({ error: "El nombre debe tener entre 2 y 100 caracteres" });
-    const padres = limpiarPadres(b.padres);
+    const padres = limpiarIds(b.padres, 50);
     if (!padres) return res.status(400).json({ error: "Padres inválidos" });
     req.body = { nivel, nombre, padres };
     next();
@@ -61,9 +61,16 @@ export const validarEdicion = (req, res, next) => {
     const b = req.body ?? {};
     const nombre = limpiarNombre(b.nombre);
     if (!nombre) return res.status(400).json({ error: "El nombre debe tener entre 2 y 100 caracteres" });
-    const padres = limpiarPadres(b.padres);
+    const padres = limpiarIds(b.padres, 50);
     if (!padres) return res.status(400).json({ error: "Padres inválidos" });
     req.body = { nombre, padres };
+    next();
+};
+
+export const validarHijos = (req, res, next) => {
+    const hijos = limpiarIds(req.body?.hijos, 500);
+    if (!hijos) return res.status(400).json({ error: "Lista de motivos inválida" });
+    req.body = { hijos };
     next();
 };
 

@@ -23,6 +23,140 @@ import { evaluarFilas, marcarYaImportadas, resumir } from "../utils/importacionP
 // ============================================================================
 
 const LOCK_IMPORTACION = [712026, 3];
+const LOCK_FINCAS = 712027;
+const ZONA_TEXTO = { 1: "Chiapas", 2: "Colima", 3: "Tabasco" };
+
+// ----------------------------------------------------------------------------
+// Sugerencias de finca: mismo código en otro productor y nombres parecidos
+// ----------------------------------------------------------------------------
+const PALABRAS_VACIAS = new Set(["EL", "LA", "LOS", "LAS", "DE", "DEL", "Y", "FINCA", "RANCHO", "PREDIO", "SAN", "SANTA"]);
+const normalizarNombre = (t) =>
+    String(t ?? "")
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .toUpperCase()
+        .replace(/[^A-Z0-9 ]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+const palabras = (t) => normalizarNombre(t).split(" ").filter((p) => p.length > 1 && !PALABRAS_VACIAS.has(p));
+
+const parecido = (a, b) => {
+    const na = normalizarNombre(a);
+    const nb = normalizarNombre(b);
+    if (!na || !nb) return 0;
+    if (na === nb) return 1;
+    if (na.includes(nb) || nb.includes(na)) return 0.8;
+    const pa = new Set(palabras(a));
+    const pb = new Set(palabras(b));
+    if (!pa.size || !pb.size) return 0;
+    const comunes = [...pa].filter((p) => pb.has(p)).length;
+    return comunes / Math.max(pa.size, pb.size);
+};
+
+const armarSugerencias = (fincas, { id_productor, codigo_finca, nombre }) =>
+    fincas
+        .map((f) => {
+            const mismoCodigo = String(f.codigo_finca).toUpperCase() === codigo_finca;
+            const mismoProductor = Number(f.id_productor) === id_productor;
+            const similitud = nombre ? parecido(nombre, f.nombre) : 0;
+            let motivo = null;
+            if (mismoProductor && mismoCodigo) motivo = Number(f.estado) === 1 ? "misma" : "baja";
+            else if (mismoCodigo && similitud >= 0.5) motivo = "mismo_codigo_y_nombre";
+            else if (mismoCodigo) motivo = "mismo_codigo";
+            else if (similitud >= 0.5) motivo = "nombre_parecido";
+            if (!motivo) return null;
+            const puntos =
+                { misma: 100, baja: 90, mismo_codigo_y_nombre: 80, mismo_codigo: 50, nombre_parecido: 30 }[motivo] +
+                similitud * 10 +
+                (Number(f.estado) === 1 ? 2 : 0);
+            return {
+                id_finca: f.id_finca,
+                codigo_finca: f.codigo_finca,
+                nombre: f.nombre,
+                zona: Number(f.zona),
+                zona_texto: ZONA_TEXTO[Number(f.zona)] ?? "Sin zona",
+                org_inv_nombre: f.org_inv_nombre || null,
+                estado: Number(f.estado),
+                id_productor: f.id_productor,
+                codigo_productor: f.codigo_productor,
+                nombre_productor: f.nombre_productor,
+                productor_activo: Number(f.productor_estado) === 1,
+                motivo,
+                similitud: Math.round(similitud * 100),
+                puntos
+            };
+        })
+        .filter(Boolean)
+        .sort((a, b) => b.puntos - a.puntos || a.codigo_productor.localeCompare(b.codigo_productor))
+        .slice(0, 10)
+        .map(({ puntos, ...resto }) => resto);
+
+// GET /produccion-importacion/fincas-sugeridas?id_productor&codigo_finca&nombre
+const sugerirFincas = async (req, res) => {
+    try {
+        const filtros = req.filtros;
+        res.status(200).json(armarSugerencias(await model.getFincasParaSugerir(), filtros));
+    } catch (error) {
+        console.error("Error al sugerir fincas:", error);
+        res.status(500).json({ error: "Error al buscar fincas parecidas" });
+    }
+};
+
+// POST /produccion-importacion/fincas
+// body: { id_productor, codigo_finca, nombre, zona, org_inv_nombre? }
+// Si la finca (productor + código) ya existe dada de baja, se reactiva.
+// Si ya existe activa, no se duplica.
+const altaFinca = async (req, res) => {
+    const d = req.body;
+    const client = await db.connect();
+    try {
+        await client.query("BEGIN");
+        await client.query("SELECT pg_advisory_xact_lock($1, $2)", [LOCK_FINCAS, d.id_productor]);
+
+        const productor = await model.getProductor(client, d.id_productor);
+        if (!productor) {
+            await client.query("ROLLBACK");
+            return res.status(404).json({ error: "El productor no existe" });
+        }
+        if (Number(productor.estado) !== 1) {
+            await client.query("ROLLBACK");
+            return res.status(409).json({ error: `El productor ${productor.codigo_productor} está dado de baja: reactívalo primero` });
+        }
+
+        const existentes = await model.getFincaPorCodigo(client, d.id_productor, d.codigo_finca);
+        const activa = existentes.find((f) => Number(f.estado) === 1);
+        if (activa) {
+            await client.query("ROLLBACK");
+            return res.status(409).json({
+                error: `La finca ${productor.codigo_productor} ${d.codigo_finca} ya existe activa ("${activa.nombre}"): revalida el archivo`
+            });
+        }
+
+        let mensaje;
+        if (existentes.length) {
+            await model.reactivarFinca(client, existentes[0].id_finca, d.org_inv_nombre);
+            mensaje = `Finca ${productor.codigo_productor} ${d.codigo_finca} "${existentes[0].nombre}" reactivada`;
+        } else {
+            await model.crearFinca(client, d);
+            mensaje = `Finca ${productor.codigo_productor} ${d.codigo_finca} "${d.nombre}" dada de alta en ${ZONA_TEXTO[d.zona]}`;
+        }
+        await client.query("COMMIT");
+
+        res.status(201).json({
+            mensaje,
+            aviso: d.org_inv_nombre ? null : "Quedó sin organización de inventario: complétala en Catálogos › Fincas."
+        });
+    } catch (error) {
+        await client.query("ROLLBACK");
+        console.error("Error al dar de alta la finca:", error);
+        if (["23502", "23503", "23505", "23514", "P0001"].includes(error.code)) {
+            return res.status(409).json({ error: `La BD rechazó la finca: ${error.message}` });
+        }
+        res.status(500).json({ error: "Error al dar de alta la finca" });
+    } finally {
+        client.release();
+    }
+};
 
 const evaluar = async (ejecutor, filas, destinos) => {
     const catalogos = await model.getCatalogos(ejecutor);
@@ -220,6 +354,8 @@ const asignarCamara = async (req, res) => {
 };
 
 export const produccionImportacionController = {
+    sugerirFincas,
+    altaFinca,
     getCatalogos,
     vistaPrevia,
     confirmar,

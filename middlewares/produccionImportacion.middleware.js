@@ -82,6 +82,41 @@ export const validarCargaImportacion = (req, res, next) => {
     next();
 };
 
+// ----------------------------------------------------------------------------
+// Alta de finca desde la importación
+// ----------------------------------------------------------------------------
+const limpiar = (v) => (typeof v === "string" ? v.trim().replace(/\s+/g, " ").toUpperCase() : "");
+
+export const validarSugerenciaFinca = (req, res, next) => {
+    const id_productor = Number(req.query.id_productor);
+    const codigo_finca = limpiar(req.query.codigo_finca);
+    const nombre = limpiar(req.query.nombre);
+    if (!Number.isInteger(id_productor) || id_productor <= 0) return res.status(400).json({ error: "Productor inválido" });
+    if (!/^[0-9A-Z]{3}$/.test(codigo_finca)) return res.status(400).json({ error: "El código de finca debe tener 3 caracteres" });
+    if (nombre.length > 70) return res.status(400).json({ error: "Nombre demasiado largo" });
+    // Express 5: req.query es de solo lectura
+    req.filtros = { id_productor, codigo_finca, nombre };
+    next();
+};
+
+export const validarAltaFinca = (req, res, next) => {
+    const b = req.body ?? {};
+    const id_productor = Number(b.id_productor);
+    const codigo_finca = limpiar(b.codigo_finca);
+    const nombre = limpiar(b.nombre);
+    const zona = Number(b.zona);
+    const org = limpiar(b.org_inv_nombre);
+    if (!Number.isInteger(id_productor) || id_productor <= 0) return res.status(400).json({ error: "Productor inválido" });
+    if (!/^[0-9A-Z]{3}$/.test(codigo_finca)) {
+        return res.status(400).json({ error: "El código de finca debe tener 3 letras o números (va al lote)" });
+    }
+    if (nombre.length < 2 || nombre.length > 70) return res.status(400).json({ error: "El nombre debe tener entre 2 y 70 caracteres" });
+    if (![1, 2, 3].includes(zona)) return res.status(400).json({ error: "Elige la zona: Chiapas, Colima o Tabasco" });
+    if (org.length > 70) return res.status(400).json({ error: "La organización de inventario no puede exceder 70 caracteres" });
+    req.body = { id_productor, codigo_finca, nombre, zona, org_inv_nombre: org || null };
+    next();
+};
+
 export const validarAsignacionCamara = (req, res, next) => {
     const { ids, id_camara } = req.body ?? {};
 

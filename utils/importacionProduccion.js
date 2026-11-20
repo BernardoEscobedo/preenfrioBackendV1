@@ -27,6 +27,10 @@ import { aFechaISO, semanaISO } from "./fechas.js";
 //   · El turno del lote sale del SKU.
 //   · Las filas repetidas SÍ son producción: se cargan todas. La huella
 //     solo evita volver a cargar lo que ya entró en un archivo anterior.
+//   · Finca que no existe (o está dada de baja) para un productor activo:
+//     la fila es error, pero trae "finca_faltante" con lo que dice el Excel
+//     (código, nombre, zona por la Región) para darla de alta o reactivarla
+//     desde Corregir. Al revalidar, todas sus filas se arreglan solas.
 // ============================================================================
 
 export const MAX_FILAS = 2000;
@@ -47,6 +51,13 @@ export const limpiarTexto = (v) =>
     v === undefined || v === null ? "" : String(v).trim().replace(/\s+/g, " ");
 
 const sinAcentos = (t) => t.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+
+/** "COLIMA" → 2. null si la región no corresponde a una zona. */
+const zonaDeRegion = (region) => {
+    const r = sinAcentos(limpiarTexto(region).toUpperCase());
+    const hallada = Object.entries(ZONAS).find(([, z]) => z.nombre === r);
+    return hallada ? Number(hallada[0]) : null;
+};
 
 /** Misma llave que la columna generada cedis_equivalencias.clave */
 export const claveDestino = (cedis, cliente) =>
@@ -143,6 +154,7 @@ const evaluarFila = (entrada, cat, destinos) => {
     const [prodColumna] = tokens(entrada.productor);
     let finca = null;
     let productor = null;
+    let fincaFaltante = null;
 
     if (!limpiarTexto(entrada.finca)) error("finca", "Falta la finca");
     else if (!PATRON_PRODUCTOR.test(prodFinca ?? "") || !PATRON_FINCA.test(codFinca ?? ""))
@@ -156,8 +168,24 @@ const evaluarFila = (entrada, cat, destinos) => {
         else if (Number(productor.estado) !== 1) error("productor", `El productor ${prodFinca} está dado de baja`);
         else {
             const candidatas = cat.fincas.get(`${productor.id_productor}|${codFinca}`) ?? [];
-            if (candidatas.length === 0)
-                error("finca", `La finca ${codFinca} no está activa para el productor ${prodFinca}`);
+            if (candidatas.length === 0) {
+                const baja = cat.fincasBaja?.get(`${productor.id_productor}|${codFinca}`) ?? null;
+                fincaFaltante = {
+                    id_productor: productor.id_productor,
+                    codigo_productor: productor.codigo_productor,
+                    nombre_productor: productor.nombre,
+                    codigo_finca: codFinca,
+                    nombre: baja?.nombre ?? tokens(entrada.finca).slice(2).join(" "),
+                    zona: baja ? Number(baja.zona) : zonaDeRegion(entrada.region),
+                    id_finca_baja: baja ? baja.id_finca : null
+                };
+                error(
+                    "finca",
+                    baja
+                        ? `La finca ${codFinca} de ${prodFinca} está dada de baja: reactívala desde Corregir`
+                        : `La finca ${codFinca} no está activa para el productor ${prodFinca}: dala de alta desde Corregir`
+                );
+            }
             else if (candidatas.length > 1)
                 error("finca", `La finca ${codFinca} está duplicada para ${prodFinca}: da de baja las repetidas`);
             else finca = candidatas[0];
@@ -294,6 +322,7 @@ const evaluarFila = (entrada, cat, destinos) => {
         datos,
         destino,
         lote,
+        finca_faltante: fincaFaltante,
         huella: null
     };
 

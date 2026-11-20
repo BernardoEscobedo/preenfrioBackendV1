@@ -3,7 +3,9 @@ import { produccionImportacionController as c } from "../controllers/produccionI
 import {
     validarCargaImportacion,
     validarAsignacionCamara,
-    validarFiltrosSinCamara
+    validarFiltrosSinCamara,
+    validarSugerenciaFinca,
+    validarAltaFinca
 } from "../middlewares/produccionImportacion.middleware.js";
 import { verifyToken, verifyCoordinador } from "../middlewares/jwt.middleware.js";
 import { cargarAlcance } from "../middlewares/alcance.middleware.js";
@@ -27,6 +29,8 @@ const router = Router();
 //   GET   /sin-camara      producción sin cámara (?semana ?fecha_empaque)
 //   GET   /camaras         preenfríos y conservaciones con su ocupación
 //   PATCH /asignar-camara  { ids, id_camara }
+//   GET   /fincas-sugeridas  fincas parecidas a la que falta (?id_productor ?codigo_finca ?nombre)
+//   POST  /fincas            alta (o reactivación) de la finca que trae el Excel
 //
 // COORDINADORES DE TRANSPORTE (roles 5, 6 y 7)
 //   No suben la producción del día: /catalogos, /vista-previa y /confirmar
@@ -47,6 +51,10 @@ const sinCoordTransporte = (req, res, next) =>
 router.get("/catalogos", verifyToken, verifyCoordinador, sinCoordTransporte, c.getCatalogos);
 router.post("/vista-previa", verifyToken, verifyCoordinador, sinCoordTransporte, validarCargaImportacion, c.vistaPrevia);
 router.post("/confirmar", verifyToken, verifyCoordinador, sinCoordTransporte, validarCargaImportacion, c.confirmar);
+
+// ---- Fincas que faltan en el Excel ----
+router.get("/fincas-sugeridas", verifyToken, verifyCoordinador, sinCoordTransporte, validarSugerenciaFinca, c.sugerirFincas);
+router.post("/fincas", verifyToken, verifyCoordinador, sinCoordTransporte, validarAltaFinca, c.altaFinca);
 
 // ---- Asignación de cámara (filtrada por zona) ----
 router.get("/sin-camara", verifyToken, verifyCoordinador, cargarAlcance, validarFiltrosSinCamara, c.getSinCamara);

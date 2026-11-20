@@ -63,17 +63,15 @@ export const validarFinca = (req, res, next) => {
     }
 
     // ---- Organización de inventario ----
-    if (
-        !org_inv_nombre ||
-        typeof org_inv_nombre !== "string" ||
-        org_inv_nombre.trim() === ""
-    ) {
+    // Opcional: una finca dada de alta desde la importación nace sin ella y
+    // se completa después. Vacía se guarda como NULL.
+    if (org_inv_nombre !== undefined && org_inv_nombre !== null && typeof org_inv_nombre !== "string") {
         return res.status(400).json({
-            error: 'El campo "org_inv_nombre" es obligatorio'
+            error: 'El campo "org_inv_nombre" no es válido'
         });
     }
 
-    if (org_inv_nombre.length > 70) {
+    if (org_inv_nombre && org_inv_nombre.length > 70) {
         return res.status(400).json({
             error: 'El campo "org_inv_nombre" no puede exceder 70 caracteres'
         });
@@ -108,7 +106,7 @@ export const validarFinca = (req, res, next) => {
     // Normalización
     req.body.codigo_finca = codigo;
     req.body.nombre = nombre.trim();
-    req.body.org_inv_nombre = org_inv_nombre.trim();
+    req.body.org_inv_nombre = org_inv_nombre ? org_inv_nombre.trim() || null : null;
     req.body.zona = Number(zona);
     req.body.id_productor = Number(id_productor);
     req.body.estado = estadoNum;

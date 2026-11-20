@@ -28,9 +28,8 @@ const getCatalogos = async (ejecutor = db) => {
              FROM productores`
         ),
         ejecutor.query(
-            `SELECT id_finca, UPPER(TRIM(codigo_finca)) AS codigo_finca, nombre, zona, id_productor
-             FROM fincas
-             WHERE estado = 1`
+            `SELECT id_finca, UPPER(TRIM(codigo_finca)) AS codigo_finca, nombre, zona, id_productor, estado
+             FROM fincas`
         ),
         ejecutor.query(
             `SELECT id_sku, UPPER(TRIM(codigo_sku)) AS codigo_sku, calidad, turno, estado
@@ -40,10 +39,14 @@ const getCatalogos = async (ejecutor = db) => {
         ejecutor.query(`SELECT clave, id_cc FROM cedis_equivalencias`)
     ]);
 
+    // Activas por productor + código. Las dadas de baja aparte: sirven para
+    // ofrecer reactivarlas en lugar de duplicarlas.
     const fincasPorClave = new Map();
+    const fincasBaja = new Map();
     for (const f of fincas.rows) {
         const k = `${f.id_productor}|${f.codigo_finca}`;
-        fincasPorClave.set(k, [...(fincasPorClave.get(k) ?? []), f]);
+        if (Number(f.estado) === 1) fincasPorClave.set(k, [...(fincasPorClave.get(k) ?? []), f]);
+        else if (!fincasBaja.has(k)) fincasBaja.set(k, f);
     }
 
     // Si un SKU estuviera repetido, gana el activo
@@ -56,6 +59,7 @@ const getCatalogos = async (ejecutor = db) => {
     return {
         productores: new Map(productores.rows.map((p) => [p.codigo_productor, p])),
         fincas: fincasPorClave,
+        fincasBaja,
         skus: skusPorCodigo,
         cedis: new Map(cedis.rows.map((c) => [Number(c.id_cc), c])),
         equivalencias: new Map(equivalencias.rows.map((e) => [e.clave, Number(e.id_cc)]))
@@ -247,7 +251,70 @@ const asignarCamara = async (ejecutor, ids, id_camara) => {
     return result.rowCount;
 };
 
+// ----------------------------------------------------------------------------
+// Alta de fincas desde la importación
+// ----------------------------------------------------------------------------
+// Todas las fincas con su productor: el controller arma las sugerencias
+// (mismo código en otro productor, nombre parecido, dada de baja).
+const getFincasParaSugerir = async () =>
+    (
+        await db.query(
+            `SELECT f.id_finca, TRIM(f.codigo_finca) AS codigo_finca, f.nombre, f.zona, f.estado,
+                    f.org_inv_nombre, p.id_productor, TRIM(p.codigo_productor) AS codigo_productor,
+                    p.nombre AS nombre_productor, p.estado AS productor_estado
+             FROM fincas f
+             JOIN productores p ON p.id_productor = f.id_productor`
+        )
+    ).rows;
+
+const getProductor = async (ejecutor, id_productor) =>
+    (
+        await ejecutor.query(
+            `SELECT id_productor, TRIM(codigo_productor) AS codigo_productor, nombre, estado
+             FROM productores WHERE id_productor = $1`,
+            [id_productor]
+        )
+    ).rows[0];
+
+// La misma finca (productor + código), activa o no, bloqueada
+const getFincaPorCodigo = async (ejecutor, id_productor, codigo_finca) =>
+    (
+        await ejecutor.query(
+            `SELECT id_finca, codigo_finca, nombre, zona, estado
+             FROM fincas
+             WHERE id_productor = $1 AND UPPER(TRIM(codigo_finca)) = $2
+             ORDER BY estado DESC, id_finca
+             FOR UPDATE`,
+            [id_productor, codigo_finca]
+        )
+    ).rows;
+
+const crearFinca = async (ejecutor, d) =>
+    (
+        await ejecutor.query(
+            `INSERT INTO fincas (codigo_finca, nombre, org_inv_nombre, zona, id_productor, estado)
+             VALUES ($1, $2, $3, $4, $5, 1)
+             RETURNING id_finca`,
+            [d.codigo_finca, d.nombre, d.org_inv_nombre, d.zona, d.id_productor]
+        )
+    ).rows[0];
+
+// Reactiva. La organización solo se escribe si la finca no tenía.
+const reactivarFinca = (ejecutor, id_finca, org_inv_nombre) =>
+    ejecutor.query(
+        `UPDATE fincas
+         SET estado = 1,
+             org_inv_nombre = COALESCE(NULLIF(btrim(org_inv_nombre), ''), $2)
+         WHERE id_finca = $1`,
+        [id_finca, org_inv_nombre]
+    );
+
 const produccionImportacionModel = {
+    getFincasParaSugerir,
+    getProductor,
+    getFincaPorCodigo,
+    crearFinca,
+    reactivarFinca,
     getCatalogos,
     getListasCorreccion,
     contarHuellas,
