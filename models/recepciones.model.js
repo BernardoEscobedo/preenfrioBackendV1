@@ -192,6 +192,8 @@ const getEsperadas = async (
             COALESCE(nl.veces, 0) AS veces_no_llego,
             nl.ultima             AS ultimo_no_llego,
             COALESCE(rc.viajes, 0) AS recepciones,
+            pp.origen,
+            pp.id_produccion_origen,
             CASE
                 WHEN c.id_cierre IS NOT NULL                          THEN 'completa'
                 WHEN v.cajas_recibidas > 0 OR v.tarimas_recibidas > 0 THEN 'parcial'
@@ -211,6 +213,7 @@ const getEsperadas = async (
             FROM recepciones
             WHERE id_produccion = v.id_produccion AND estado = 1
         ) rc ON true
+        JOIN produccion pp ON pp.id_produccion = v.id_produccion
         WHERE v.id_camara IS NOT NULL
           AND ($1::INT IS NULL OR v.semana = $1)
           AND ($2::INT IS NULL OR v.id_camara = $2)
@@ -648,7 +651,108 @@ const reabrirCierre = async (id_cierre, { motivo, id_usuario }) => {
     return result.rows[0];
 };
 
+// ============================================================================
+// RECEPCIÓN NO PLANEADA
+// ============================================================================
+// Fruta que llega al andén y no estaba en la planeación: otra calidad o más
+// cajas. Se guarda como línea nueva de producción (origen = 2) colgada de la
+// línea planeada (id_produccion_origen), con su recepción y su confirmación
+// completa en la misma transacción.
+
+// Línea planeada de la que sale lo no planeado (zona del usuario), bloqueada
+const getOrigenNoPlaneada = async (ejecutor, id_produccion) => {
+    const result = await ejecutor.query(
+        `
+        SELECT p.id_produccion, p.codigo_lote, p.estado, p.id_camara, p.semana,
+               p.id_finca, p.id_productor, p.fecha_empaque, p.fecha_entrega, p.transito,
+               p.id_cc, p.id_sku, s.codigo_sku, cam.nombre_camara
+        FROM produccion p
+        JOIN sku_pt s         ON s.id_sku      = p.id_sku
+        JOIN fincas f         ON f.id_finca    = p.id_finca
+        LEFT JOIN camaras cam ON cam.id_camara = p.id_camara
+        WHERE p.id_produccion = $1
+          AND ($2::INT IS NULL OR f.zona = $2)
+        FOR UPDATE OF p
+        `,
+        [id_produccion, zonaActual()]
+    );
+    return result.rows[0];
+};
+
+// SKUs activos con el lote que les tocaría (el turno sale del SKU) y CEDIS
+const getCatalogosNoPlaneada = async (id_produccion) => {
+    const [skus, cedis] = await Promise.all([
+        db.query(
+            `
+            SELECT s.id_sku, s.codigo_sku, s.calidad, s.turno,
+                   fn_generar_lote(f.zona, pr.codigo_productor, f.codigo_finca,
+                                   p.semana, p.fecha_empaque, s.turno) AS lote_sugerido
+            FROM produccion p
+            JOIN fincas f       ON f.id_finca      = p.id_finca
+            JOIN productores pr ON pr.id_productor = p.id_productor
+            CROSS JOIN sku_pt s
+            WHERE p.id_produccion = $1
+              AND s.estado = 1
+              AND ($2::INT IS NULL OR f.zona = $2)
+            ORDER BY s.calidad, s.codigo_sku
+            `,
+            [id_produccion, zonaActual()]
+        ),
+        db.query(
+            `SELECT id_cc, cliente, cedis, acronimo FROM cedis_cliente
+             WHERE estado = 1 ORDER BY acronimo, cliente, cedis`
+        )
+    ]);
+    return { skus: skus.rows, cedis: cedis.rows };
+};
+
+const getSkusActivos = async (ejecutor, ids) =>
+    (await ejecutor.query(`SELECT id_sku, codigo_sku FROM sku_pt WHERE estado = 1 AND id_sku = ANY($1::INT[])`, [ids])).rows;
+
+const getCedisActivos = async (ejecutor, ids) =>
+    (await ejecutor.query(`SELECT id_cc FROM cedis_cliente WHERE estado = 1 AND id_cc = ANY($1::INT[])`, [ids])).rows.map(
+        (r) => Number(r.id_cc)
+    );
+
+// Línea nueva de producción: plan = lo recibido, así su cierre no genera
+// diferencia. id_zona lo pone trg_produccion_zona desde la finca.
+const crearProduccionNoPlaneada = async (ejecutor, d) => {
+    const result = await ejecutor.query(
+        `
+        INSERT INTO produccion (
+            semana, id_finca, id_productor, fecha_empaque, transito, fecha_entrega,
+            id_cc, id_sku, cajas_procesadas, estiba_pallets, comentarios,
+            id_camara, codigo_lote, origen, id_produccion_origen
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 2, $14)
+        RETURNING id_produccion, codigo_lote
+        `,
+        [
+            d.semana,
+            d.id_finca,
+            d.id_productor,
+            d.fecha_empaque,
+            d.transito,
+            d.fecha_entrega,
+            d.id_cc,
+            d.id_sku,
+            d.cajas,
+            d.tarimas,
+            d.comentarios,
+            d.id_camara,
+            d.codigo_lote,
+            d.id_produccion_origen
+        ]
+    );
+    return result.rows[0];
+};
+
 const recepcionesModel = {
+    getOrigenNoPlaneada,
+    getCatalogosNoPlaneada,
+    getSkusActivos,
+    getCedisActivos,
+    crearProduccionNoPlaneada,
     getRecepciones,
     getRecepcionById,
     getEsperadas,

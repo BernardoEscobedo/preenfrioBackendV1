@@ -358,6 +358,85 @@ export const validarRecepcionLote = (req, res, next) => {
 };
 
 // ----------------------------------------------------------------------------
+// Recepción no planeada (supervisor+)
+// ----------------------------------------------------------------------------
+// Otra calidad o más cajas que no venían en la planeación. Cada renglón:
+// SKU, CEDIS (se elige en el momento), cajas, tarimas y lote (sugerido o
+// capturado). Motivo obligatorio.
+const PATRON_LOTE = /^[A-Z][0-9A-Z]{5}-\d{6}-\d$/;
+
+export const validarNoPlaneado = (req, res, next) => {
+    const b = req.body ?? {};
+    const idOrigen = Number(b.id_produccion_origen);
+    if (!Number.isInteger(idOrigen) || idOrigen <= 0) {
+        return res.status(400).json({ error: "Falta la línea planeada de la que sale lo no planeado" });
+    }
+    const fecha = b.fecha_recepcion ? aFechaISO(b.fecha_recepcion) : null;
+    if (!fecha) return res.status(400).json({ error: 'El campo "fecha_recepcion" es obligatorio (AAAA-MM-DD)' });
+    if (esFechaFutura(fecha)) return res.status(400).json({ error: "La fecha de recepción no puede ser futura" });
+    if (!b.hora_recepcion || !PATRON_HORA.test(String(b.hora_recepcion))) {
+        return res.status(400).json({ error: 'El campo "hora_recepcion" es obligatorio (HH:MM)' });
+    }
+    let camaraNum = null;
+    if (b.id_camara !== undefined && b.id_camara !== null && b.id_camara !== "") {
+        camaraNum = Number(b.id_camara);
+        if (!Number.isInteger(camaraNum) || camaraNum <= 0) return res.status(400).json({ error: 'El campo "id_camara" debe ser numérico' });
+    }
+    const temp = leerTemperatura(b.temperatura);
+    if (temp.error) return res.status(400).json({ error: temp.error });
+
+    const motivo = b.motivo ? String(b.motivo).trim().replace(/\s+/g, " ") : "";
+    if (motivo.length < 5) {
+        return res.status(400).json({ error: "Explica por qué llegó fruta no planeada (al menos 5 caracteres)" });
+    }
+    if (motivo.length > 180) return res.status(400).json({ error: "El motivo no puede exceder 180 caracteres" });
+
+    if (!Array.isArray(b.lineas) || b.lineas.length === 0) {
+        return res.status(400).json({ error: "Captura al menos un renglón no planeado" });
+    }
+    if (b.lineas.length > 20) return res.status(400).json({ error: "Máximo 20 renglones no planeados" });
+
+    const limpias = [];
+    for (const [i, l] of b.lineas.entries()) {
+        const n = i + 1;
+        const id_sku = Number(l?.id_sku);
+        const id_cc = Number(l?.id_cc);
+        if (!Number.isInteger(id_sku) || id_sku <= 0) return res.status(400).json({ error: `Renglón ${n}: elige el SKU` });
+        if (!Number.isInteger(id_cc) || id_cc <= 0) return res.status(400).json({ error: `Renglón ${n}: elige el destino` });
+        const cajas = l.cajas === "" || l.cajas == null ? 0 : Number(l.cajas);
+        const tarimas = l.tarimas === "" || l.tarimas == null ? 0 : Number(l.tarimas);
+        if (!esEnteroNoNegativo(cajas) || !esEnteroNoNegativo(tarimas)) {
+            return res.status(400).json({ error: `Renglón ${n}: cajas y tarimas deben ser enteros mayores o iguales a 0` });
+        }
+        if (cajas === 0 && tarimas === 0) return res.status(400).json({ error: `Renglón ${n}: captura cajas o tarimas` });
+        const incoherencia = errorCoherencia(cajas, tarimas);
+        if (incoherencia) return res.status(400).json({ error: `Renglón ${n}: revisa las cantidades, ${incoherencia}` });
+        const lote = String(l.codigo_lote ?? "").trim().toUpperCase();
+        if (!PATRON_LOTE.test(lote)) {
+            return res.status(400).json({ error: `Renglón ${n}: el lote debe tener el formato A01002-471911-1` });
+        }
+        limpias.push({ id_sku, id_cc, cajas, tarimas, codigo_lote: lote });
+    }
+
+    req.body = {
+        id_produccion_origen: idOrigen,
+        fecha_recepcion: fecha,
+        hora_recepcion: String(b.hora_recepcion),
+        id_camara: camaraNum,
+        temperatura: temp.valor,
+        motivo,
+        lineas: limpias
+    };
+    next();
+};
+
+export const validarIdLinea = (req, res, next) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: "Línea inválida" });
+    next();
+};
+
+// ----------------------------------------------------------------------------
 // Validación de la edición
 // ----------------------------------------------------------------------------
 // Solo temperatura y observaciones. Las cantidades NO se editan: el trigger

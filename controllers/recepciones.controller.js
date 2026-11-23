@@ -944,7 +944,157 @@ const reabrirCierre = async (req, res) => {
     }
 };
 
+// ============================================================================
+// RECEPCIÓN NO PLANEADA · supervisor+
+// ============================================================================
+// Fruta que llegó y no estaba en la planeación: otra calidad (SKU) o más
+// cajas de la misma. Cada renglón crea una línea nueva de producción
+// (origen = 2) colgada de la línea planeada, con la misma finca, productor,
+// semana, empaque y cámara; el CEDIS lo eligen en el momento. Luego se
+// registra su recepción (los triggers reparten entre cámara y cola) y se
+// confirma completa (plan = recibido: no genera diferencia).
+// El motivo es obligatorio y queda en comentarios de la producción y en la
+// observación de la recepción.
+// ============================================================================
+
+// GET /api/preenfrio/recepciones/no-planeada/catalogos/:id
+const getCatalogosNoPlaneada = async (req, res) => {
+    try {
+        const r = await recepcionesModel.getCatalogosNoPlaneada(Number(req.params.id));
+        if (!r.skus.length) return res.status(404).json({ error: "Línea no encontrada" });
+        res.status(200).json(r);
+    } catch (error) {
+        console.error("Error al obtener catálogos de recepción no planeada:", error);
+        res.status(500).json({ error: "Error al obtener los catálogos" });
+    }
+};
+
+// POST /api/preenfrio/recepciones/no-planeada
+const recibirNoPlaneado = async (req, res) => {
+    const { id_produccion_origen, fecha_recepcion, hora_recepcion, id_camara, temperatura, motivo, lineas } = req.body;
+    const client = await db.connect();
+    try {
+        await client.query("BEGIN");
+
+        const origen = await recepcionesModel.getOrigenNoPlaneada(client, id_produccion_origen);
+        if (!origen) {
+            await client.query("ROLLBACK");
+            return res.status(404).json({ error: "La línea planeada no existe" });
+        }
+        if (Number(origen.estado) === 0) {
+            await client.query("ROLLBACK");
+            return res.status(409).json({ error: `La línea ${origen.codigo_lote ?? ""} está cancelada` });
+        }
+
+        const destino = id_camara ?? origen.id_camara;
+        if (destino === null || destino === undefined) {
+            await client.query("ROLLBACK");
+            return res.status(409).json({ error: "La línea no tiene preenfrío asignado: no se puede recibir" });
+        }
+        if (Array.isArray(req.camaras) && !req.camaras.includes(Number(destino))) {
+            await client.query("ROLLBACK");
+            return res.status(403).json({ error: "No tienes acceso a la cámara destino" });
+        }
+
+        const disp = await recepcionesModel.getDisponibilidad(destino, client);
+        const problemas = [];
+        if (!disp) problemas.push("La cámara indicada no existe");
+        else if (Number(disp.estado) !== 1) problemas.push(`La cámara "${disp.nombre_camara}" está fuera de servicio`);
+        else if (disp.en_mantenimiento)
+            problemas.push(`La cámara "${disp.nombre_camara}" está en mantenimiento: toda la fruta quedaría en cola`);
+
+        const idsSku = [...new Set(lineas.map((l) => l.id_sku))];
+        const skus = await recepcionesModel.getSkusActivos(client, idsSku);
+        if (skus.length !== idsSku.length) problemas.push("Algún SKU no existe o está dado de baja");
+        const idsCc = [...new Set(lineas.map((l) => l.id_cc))];
+        const ccs = await recepcionesModel.getCedisActivos(client, idsCc);
+        if (ccs.length !== idsCc.length) problemas.push("Algún CEDIS no existe o está dado de baja");
+
+        if (problemas.length) {
+            await client.query("ROLLBACK");
+            return res.status(409).json({ error: `No se registró nada: ${problemas.join("; ")}` });
+        }
+
+        const codigoSku = new Map(skus.map((s) => [Number(s.id_sku), s.codigo_sku]));
+        const nota = `NO PLANEADA (de ${origen.codigo_lote ?? `línea ${origen.id_produccion}`} · ${origen.codigo_sku}): ${motivo}`.slice(0, 250);
+
+        const creadas = [];
+        const insertadas = [];
+        for (const l of lineas) {
+            const nueva = await recepcionesModel.crearProduccionNoPlaneada(client, {
+                semana: origen.semana,
+                id_finca: origen.id_finca,
+                id_productor: origen.id_productor,
+                fecha_empaque: origen.fecha_empaque,
+                transito: origen.transito,
+                fecha_entrega: origen.fecha_entrega,
+                id_cc: l.id_cc,
+                id_sku: l.id_sku,
+                cajas: l.cajas,
+                tarimas: l.tarimas,
+                comentarios: nota,
+                id_camara: origen.id_camara ?? destino,
+                codigo_lote: l.codigo_lote,
+                id_produccion_origen: origen.id_produccion
+            });
+            const r = await recepcionesModel.createRecepcion(
+                {
+                    id_produccion: nueva.id_produccion,
+                    id_camara: destino,
+                    fecha_recepcion,
+                    hora_recepcion,
+                    cajas_recibidas: l.cajas,
+                    tarimas_recibidas: l.tarimas,
+                    tarimas_ingresadas: null,
+                    cajas_ingresadas: null,
+                    temperatura,
+                    id_usuario: req.id_usuario,
+                    observaciones: nota
+                },
+                client
+            );
+            await recepcionesModel.confirmarCompleta(client, {
+                id_produccion: nueva.id_produccion,
+                fecha_cierre: fecha_recepcion,
+                id_camara: destino,
+                observaciones: nota,
+                id_usuario: req.id_usuario
+            });
+            insertadas.push(r.id_recepcion);
+            creadas.push({ ...nueva, codigo_sku: codigoSku.get(l.id_sku), cajas: l.cajas, tarimas: l.tarimas });
+        }
+
+        const resultado = await recepcionesModel.getResultadoRecepciones(client, insertadas);
+        await client.query("COMMIT");
+
+        const avisos = resultado
+            .filter((r) => Number(r.tarimas_en_cola) > 0)
+            .map((r) => {
+                const c = creadas.find((x) => Number(x.id_produccion) === Number(r.id_produccion));
+                return `${c?.codigo_lote ?? ""} · ${c?.codigo_sku ?? ""}: ${r.tarimas_en_cola} tarima(s) quedaron EN COLA en "${r.nombre_camara}".`;
+            });
+        const cajas = creadas.reduce((s, c) => s + c.cajas, 0);
+        const tarimas = creadas.reduce((s, c) => s + c.tarimas, 0);
+
+        res.status(201).json({
+            mensaje: `${creadas.length} línea(s) no planeada(s) recibida(s): ${cajas} cj · ${tarimas} tar`,
+            alertas: 0,
+            avisos,
+            lineas: creadas
+        });
+    } catch (error) {
+        await client.query("ROLLBACK");
+        console.error("Error al recibir lo no planeado:", error);
+        if (responderErrorBD(res, error)) return;
+        res.status(500).json({ error: "Error al registrar lo no planeado. No se guardó nada." });
+    } finally {
+        client.release();
+    }
+};
+
 export const recepcionesController = {
+    getCatalogosNoPlaneada,
+    recibirNoPlaneado,
     getRecepciones,
     getRecepcionById,
     getEsperadas,

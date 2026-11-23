@@ -7,7 +7,9 @@ import {
     validarAtencionAlerta,
     validarReapertura,
     validarIdRecepcion,
-    validarIdCierre
+    validarIdCierre,
+    validarNoPlaneado,
+    validarIdLinea
 } from "../middlewares/recepciones.middleware.js";
 import {
     cargarAlcance,
@@ -104,6 +106,27 @@ router.patch(
     validarIdCierre,
     validarReapertura,
     recepcionesController.reabrirCierre
+);
+
+// ---- Recepción no planeada (supervisor+) ----
+// Otra calidad o más cajas que no venían en la planeación: crea líneas nuevas
+// de producción (origen = 2) y las recibe completas en una transacción.
+router.get(
+    "/no-planeada/catalogos/:id",
+    verifyToken,
+    verifySupervisor,
+    cargarAlcance,
+    validarIdLinea,
+    recepcionesController.getCatalogosNoPlaneada
+);
+router.post(
+    "/no-planeada",
+    verifyToken,
+    verifySupervisor,
+    cargarAlcance,
+    validarNoPlaneado,
+    validarCamaraEnAlcance("body"),
+    recepcionesController.recibirNoPlaneado
 );
 
 router.get("/", verifyToken, verifyOperativo, cargarAlcance, recepcionesController.getRecepciones);
