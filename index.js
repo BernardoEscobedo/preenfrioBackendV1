@@ -36,6 +36,7 @@ import zonasRouter from "./routes/zonas.route.js";
 import fletesPlaneadosRouter from "./routes/fletesPlaneados.route.js";
 import tarifasRouter from "./routes/tarifas.route.js";
 import motivosRouter from "./routes/motivos.route.js";
+import costosTransporteRouter from "./routes/costosTransporte.route.js";
 
 // ============================================================================
 // VERIFICACIÓN DE ARRANQUE
@@ -118,6 +119,10 @@ app.use(`${API}/zonas`, zonasRouter);
 app.use(`${API}/fletes-planeados`, fletesPlaneadosRouter);
 app.use(`${API}/tarifas`, tarifasRouter);
 app.use(`${API}/motivos-desviacion`, motivosRouter);
+app.use(`${API}/motivos-desviacion`, motivosRouter);
+app.use(`${API}/costos-transporte`, costosTransporteRouter);
+
+
 
 app.use(`${API}/evidencias`, evidenciasRouter);
 app.use(`${API}/bajas`, bajasRouter);
