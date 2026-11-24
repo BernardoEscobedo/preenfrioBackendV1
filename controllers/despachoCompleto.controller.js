@@ -15,12 +15,15 @@ import t from "../models/despachoTarimas.model.js";
 //   5. la fruta:
 //        · TARIMAS de bloque → líneas por lote desde sus montones; los
 //          triggers descuentan las cámaras
-//        · DIRECTO de finca  → líneas sin cámara (origen 2); no hay
+//        · A GRANEL / SIN BLOQUE → fruta recibida en cámara que no está en
+//          bloques; líneas por cajas desde sus montones (más antiguos
+//          primero), nunca más de lo que no está armado en bloques
+//        · DIRECTO de finca → líneas sin cámara (origen 2); no hay
 //          inventario que descontar, el trigger valida lo pendiente
 //   6. las tarimas salen de su bloque (y el bloque vacío se desarma)
 //   7. el cierre (trg_validar_cierre y trg_validar_cierre_full)
 //
-// Un mismo camión puede llevar tarimas de cámara y fruta directa.
+// Un mismo camión puede llevar de los tres orígenes.
 //
 // SALE POR TARIMA FÍSICA DE BLOQUE
 //   Completa, media o mixta: sube la tarima entera con lo que lleva. Cada
@@ -28,9 +31,13 @@ import t from "../models/despachoTarimas.model.js";
 //   Si un montón se queda en 0 cajas, trg_cerrar_tarimas_sin_cajas cierra
 //   sus tarimas sobrantes.
 //
+// A GRANEL
+//   Se procesa DESPUÉS de retirar las tarimas del camión: así lo que sigue
+//   armado en bloques ya no incluye esas tarimas y no se cuenta doble.
+//
 // DIRECTO DE FINCA
-//   Producción sin preenfrío asignado (CEDA). Se despacha por cajas contra
-//   lo planeado y se puede repartir en varios camiones; nunca más de lo
+//   Producción sin preenfrío asignado. Se despacha por cajas contra lo
+//   planeado y se puede repartir en varios camiones; nunca más de lo
 //   pendiente. Granel puede ir con 0 tarimas.
 //
 // ⚠️ CONTEXTO DE AUDITORÍA
@@ -46,6 +53,7 @@ class ErrorNegocio extends Error {
         this.status = status;
     }
 }
+
 const falla = (mensaje, status) => {
     throw new ErrorNegocio(mensaje, status);
 };
@@ -95,7 +103,8 @@ const resolverCaja = async (c, cj, idLinea, n) => {
 // ----------------------------------------------------------------------------
 // GET /api/preenfrio/despachos/tarimas?id_cc=3&todos=1
 // ----------------------------------------------------------------------------
-// Bloques con sus tarimas y la fruta directa pendiente del destino.
+// Bloques con sus tarimas, la fruta a granel (recibida y sin bloque) y la
+// fruta directa pendiente del destino.
 const getTarimas = async (req, res) => {
     try {
         const idCc = Number(req.query.id_cc);
@@ -104,9 +113,10 @@ const getTarimas = async (req, res) => {
         }
         const todos = req.query.todos === "1" || req.query.todos === "true";
 
-        const [filas, sinBloque, directo] = await Promise.all([
+        const [filas, sinBloque, granel, directo] = await Promise.all([
             t.getTarimasDisponibles(idCc, todos, req.camaras),
             t.getSinBloque(idCc, req.camaras),
+            t.getGranelDisponible(idCc, todos, req.camaras),
             t.getDirectoDisponible(idCc, todos)
         ]);
 
@@ -130,12 +140,13 @@ const getTarimas = async (req, res) => {
                 fecha_empaque: f.fecha_empaque,
                 lotes,
                 mixta: lotes.length > 1,
-                de_otro_cliente: lotes.some((l) => Number(l.id_cc) !== idCc)
+                de_otro_cliente: lotes.some((l) => Number(l.id_cc) !== idCc),
+                ocultas_bloque: f.ocultas_bloque
             });
             bloques.set(f.id_bloque, b);
         }
 
-        res.status(200).json({ bloques: [...bloques.values()], sin_bloque: sinBloque, directo });
+        res.status(200).json({ bloques: [...bloques.values()], sin_bloque: sinBloque, granel, directo });
     } catch (error) {
         console.error("Error al obtener las tarimas:", error);
         res.status(500).json({ error: "Error al obtener la fruta disponible" });
@@ -151,6 +162,28 @@ const getClientesDirecto = async (req, res) => {
         console.error("Error al obtener los destinos directos:", error);
         res.status(500).json({ error: "Error al obtener los destinos con fruta directa" });
     }
+};
+
+// ----------------------------------------------------------------------------
+// Reparte cajas y tarimas sobre los montones, los más antiguos primero
+// ----------------------------------------------------------------------------
+const repartir = (montones, cajas, tarimas) => {
+    const propias = [];
+    let resta = cajas;
+    for (const o of montones) {
+        if (resta <= 0) break;
+        const c = Math.min(resta, Number(o.cantidad_cajas));
+        propias.push({ o, cajas: c, tarimas: 0 });
+        resta -= c;
+    }
+    let restaTar = tarimas;
+    for (const p of propias) {
+        if (restaTar <= 0) break;
+        const tar = Math.min(restaTar, Number(p.o.cantidad_tarimas), p.cajas);
+        p.tarimas = tar;
+        restaTar -= tar;
+    }
+    return { propias, faltanTarimas: restaTar };
 };
 
 // ----------------------------------------------------------------------------
@@ -184,26 +217,7 @@ const armarLineas = async (client, tarimas) => {
         if (hay < l.cajas) {
             falla(`Del lote ${l.codigo_lote} las tarimas dicen ${l.cajas} cajas, pero en "${l.nombre_camara}" hay ${hay}. Revisa el bloque: ¿ya salió fruta de ese lote?`);
         }
-
-        // 1) Cajas, del montón más antiguo al más nuevo
-        const propias = [];
-        let resta = l.cajas;
-        for (const o of montones) {
-            if (resta <= 0) break;
-            const cajas = Math.min(resta, Number(o.cantidad_cajas));
-            propias.push({ o, cajas, tarimas: 0 });
-            resta -= cajas;
-        }
-
-        // 2) Tarimas sobre esos mismos montones, sin pasar de lo que tienen
-        let restaTar = l.tarimas;
-        for (const p of propias) {
-            if (restaTar <= 0) break;
-            const tar = Math.min(restaTar, Number(p.o.cantidad_tarimas), p.cajas);
-            p.tarimas = tar;
-            restaTar -= tar;
-        }
-
+        const { propias } = repartir(montones, l.cajas, l.tarimas);
         for (const p of propias) {
             lineas.push({
                 id_ocupacion: p.o.id_ocupacion,
@@ -222,16 +236,12 @@ const armarLineas = async (client, tarimas) => {
 // ----------------------------------------------------------------------------
 const crearDespachoCompleto = async (req, res) => {
     const d = req.body;
-
     if (!req.id_usuario) {
         return res.status(401).json({ error: "No se pudo identificar al usuario de la sesión" });
     }
-
     const client = await db.connect();
-
     try {
         await client.query("BEGIN");
-
         await client.query(
             `SELECT set_config('app.id_usuario', $1, true), set_config('app.motivo', $2, true)`,
             [String(req.id_usuario), MOTIVO_AUDITORIA]
@@ -247,7 +257,6 @@ const crearDespachoCompleto = async (req, res) => {
         // ---- Tarimas de cámara (antes que nada: si no están, no se da de alta nada) ----
         const tarimas = d.id_tarimas.length ? await t.bloquearTarimas(client, d.id_tarimas) : [];
         if (tarimas.length !== d.id_tarimas.length) falla("Alguna tarima ya no existe: actualiza la lista");
-
         for (const ta of tarimas) {
             const nombre = `tarima ${ta.posicion} del bloque ${ta.codigo_bloque}`;
             if (Number(ta.estado) !== 1 || Number(ta.estado_bloque) !== 1) falla(`La ${nombre} ya salió o su bloque está desarmado: actualiza la lista`);
@@ -258,15 +267,30 @@ const crearDespachoCompleto = async (req, res) => {
                 if (l.id_cc && Number(l.id_cc) !== d.id_cc) deOtroCliente.push({ ...l, tarima: nombre });
             }
         }
-
         const lineasPicking = await armarLineas(client, tarimas);
+
+        // ---- Fruta a granel (recibida, sin bloque): validación de cliente y estado ----
+        const granel = d.lineas_granel;
+        const infoGranel = granel.length
+            ? await t.getProduccionesGranel(client, [...new Set(granel.map((l) => l.id_produccion))])
+            : [];
+        const granelPorId = new Map(infoGranel.map((p) => [Number(p.id_produccion), p]));
+        for (const l of granel) {
+            const p = granelPorId.get(l.id_produccion);
+            if (!p) falla(`La producción #${l.id_produccion} ya no existe: actualiza la lista`);
+            if (Number(p.estado) === 0) falla(`El lote ${p.codigo_lote} está cancelado`);
+            if (Array.isArray(req.camaras) && !req.camaras.includes(Number(l.id_camara)))
+                falla(`No tienes acceso a la cámara del lote ${p.codigo_lote}`, 403);
+            if (p.id_cc && Number(p.id_cc) !== d.id_cc) {
+                deOtroCliente.push({ codigo_lote: p.codigo_lote, cliente: p.cliente, cedis: p.cedis, tarima: "a granel" });
+            }
+        }
 
         // ---- Fruta directa de finca ----
         const directas = d.lineas_directas.length
             ? await t.bloquearDirectas(client, d.lineas_directas.map((l) => l.id_produccion))
             : [];
         const directaPorId = new Map(directas.map((p) => [Number(p.id_produccion), p]));
-
         for (const l of d.lineas_directas) {
             const p = directaPorId.get(l.id_produccion);
             if (!p) falla(`La producción #${l.id_produccion} ya no existe: actualiza la lista`);
@@ -296,7 +320,6 @@ const crearDespachoCompleto = async (req, res) => {
         if (operador.nuevo) altas.push(`operador ${operador.pieza.nombre}`);
         const tracto = await resolverTracto(client, tr.tractocamion, linea.id_linea_fletera);
         if (tracto.nuevo) altas.push(`tracto ${tracto.pieza.placas}`);
-
         const cajas = [];
         for (const [i, cj] of tr.cajas.entries()) {
             const r = await resolverCaja(client, cj, linea.id_linea_fletera, i + 1);
@@ -323,14 +346,14 @@ const crearDespachoCompleto = async (req, res) => {
         // ---- Documento ----
         const despacho = await m.crearDespacho(client, { ...d, id_transporte: transporte.id_transporte });
 
-        // ---- Inspección de las cajas (también para la fruta directa) ----
+        // ---- Inspección de las cajas (aplica a toda la fruta) ----
         await m.registrarInspeccion(client, despacho.id_despacho, {
             caja1: d.inspeccion[0],
             caja2: tr.tipo_unidad === 2 ? d.inspeccion[1] : null,
             id_usuario: req.id_usuario
         });
 
-        // ---- Picking de cámara (los triggers descuentan las cámaras) ----
+        // ---- Picking de tarimas (los triggers descuentan las cámaras) ----
         for (const l of lineasPicking) {
             await m.agregarLinea(client, {
                 id_despacho: despacho.id_despacho,
@@ -342,6 +365,39 @@ const crearDespachoCompleto = async (req, res) => {
             });
         }
 
+        // ---- Las tarimas salen de su bloque (antes del granel: no contar doble) ----
+        await t.retirarTarimas(client, d.id_tarimas, despacho.id_despacho);
+        const desarmados = await t.cerrarBloquesVacios(client, [...new Set(tarimas.map((x) => x.id_bloque))]);
+
+        // ---- A granel: lo que NO está armado en bloques, montones más antiguos primero ----
+        for (const l of granel) {
+            const p = granelPorId.get(l.id_produccion);
+            const montones = await t.getOcupacionesLote(client, l.id_camara, l.id_produccion);
+            const hay = montones.reduce((s, o) => s + Number(o.cantidad_cajas), 0);
+            const enBloque = await t.getCajasEnBloque(client, l.id_camara, l.id_produccion);
+            const libre = hay - enBloque;
+            if (l.cantidad_cajas > libre) {
+                falla(
+                    `Del lote ${p.codigo_lote} solo hay ${Math.max(libre, 0)} cajas sin armar en bloques en esa cámara` +
+                        (enBloque > 0 ? ` (otras ${enBloque} están en tarimas de bloque: súbelas por tarima)` : "")
+                );
+            }
+            const { propias, faltanTarimas } = repartir(montones, l.cantidad_cajas, l.cantidad_tarimas);
+            if (faltanTarimas > 0) {
+                falla(`Del lote ${p.codigo_lote} pediste ${l.cantidad_tarimas} tarimas pero esas cajas solo tienen ${l.cantidad_tarimas - faltanTarimas} en cámara`);
+            }
+            for (const q of propias) {
+                await m.agregarLinea(client, {
+                    id_despacho: despacho.id_despacho,
+                    id_produccion: l.id_produccion,
+                    id_ocupacion_origen: q.o.id_ocupacion,
+                    id_camara_origen: l.id_camara,
+                    cantidad_tarimas: q.tarimas,
+                    cantidad_cajas: q.cajas
+                });
+            }
+        }
+
         // ---- Líneas directas (sin cámara) ----
         for (const l of d.lineas_directas) {
             await t.agregarLineaDirecta(client, {
@@ -351,10 +407,6 @@ const crearDespachoCompleto = async (req, res) => {
                 cantidad_cajas: l.cantidad_cajas
             });
         }
-
-        // ---- Las tarimas salen de su bloque ----
-        await t.retirarTarimas(client, d.id_tarimas, despacho.id_despacho);
-        const desarmados = await t.cerrarBloquesVacios(client, [...new Set(tarimas.map((x) => x.id_bloque))]);
 
         // ---- Auditoría de reasignación y cierre ----
         if (deOtroCliente.length) {
@@ -368,14 +420,18 @@ const crearDespachoCompleto = async (req, res) => {
                 id_usuario: req.id_usuario
             });
         }
-        await m.cerrar(client, despacho.id_despacho, deOtroCliente.length > 0);
 
+        await m.cerrar(client, despacho.id_despacho, deOtroCliente.length > 0);
         await client.query("COMMIT");
 
         const completo = await m.getDespacho(despacho.id_despacho);
         const avisos = [];
         if (altas.length) avisos.push(`Se dieron de alta: ${altas.join(", ")}.`);
         if (desarmados.length) avisos.push(`Bloque(s) ${desarmados.join(", ")} quedaron vacíos y se desarmaron.`);
+        if (granel.length) {
+            const cj = granel.reduce((s, l) => s + l.cantidad_cajas, 0);
+            avisos.push(`${granel.length} lote(s) a granel / sin bloque: ${cj} cajas.`);
+        }
         if (d.lineas_directas.length) {
             const cj = d.lineas_directas.reduce((s, l) => s + l.cantidad_cajas, 0);
             avisos.push(`${d.lineas_directas.length} lote(s) directo de finca: ${cj} cajas.`);

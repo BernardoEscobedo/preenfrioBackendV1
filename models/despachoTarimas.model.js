@@ -2,15 +2,20 @@ import { db } from "../database/connection.database.js";
 import { zonaActual } from "../utils/contextoZona.js";
 
 // ============================================================================
-// DESPACHO POR TARIMA DE BLOQUE Y DIRECTO DE FINCA
+// DESPACHO POR TARIMA DE BLOQUE, A GRANEL Y DIRECTO DE FINCA
 // ============================================================================
-// Dos orígenes de fruta para el asistente de despacho:
+// Tres orígenes de fruta para el asistente de despacho:
 //
-//   · TARIMA de bloque (origen 1): la tarima física armada en una cámara,
-//     completa, media o mixta. Nunca por bloque completo ni cajas sueltas.
-//   · DIRECTO de finca (origen 2): producción sin cámara asignada. Nunca
-//     entra a cámara; se despacha por cajas contra lo planeado y se puede
-//     repartir en varios camiones.
+//   · TARIMA de bloque: la tarima física armada en una cámara, completa,
+//     media o mixta. Sube entera.
+//   · A GRANEL / SIN BLOQUE: fruta RECIBIDA en una cámara (preenfrío o
+//     conservación) que no está armada en bloques (CEDA, granel). Sale por
+//     cajas desde sus montones (ocupaciones), los más antiguos primero.
+//   · DIRECTO de finca (origen 2): producción sin cámara asignada, nunca
+//     recibida. Se despacha por cajas contra lo planeado.
+//
+// Cada lote trae su fecha_entrega de Producción: el asistente la usa como
+// fecha de cita del despacho.
 //
 // ZONA: todo se filtra además por la zona de la finca contra la del usuario
 // (utils/contextoZona.js). Admin, gerente y analista ven todas.
@@ -74,7 +79,8 @@ const getTarimasDisponibles = async (id_cc, todos, camaras = null) =>
                     'codigo_productor', po.codigo_productor,
                     'id_cc', p.id_cc,
                     'acronimo_cc', cc.acronimo,
-                    'fecha_empaque', p.fecha_empaque
+                    'fecha_empaque', p.fecha_empaque,
+                    'fecha_entrega', p.fecha_entrega
                 ) ORDER BY d.cantidad_cajas DESC, d.id_detalle) AS lotes,
                 SUM(d.cantidad_cajas) AS cajas,
                 MIN(p.fecha_empaque) AS fecha_empaque,
@@ -102,8 +108,8 @@ const getTarimasDisponibles = async (id_cc, todos, camaras = null) =>
         [id_cc, todos, camaras, zona(), zonaActual()]
     )).rows;
 
-// Fruta del cliente en cámara que NO está armada en bloques (no debería
-// existir: se avisa para que la armen).
+// Resumen de la fruta del cliente en cámara que NO está armada en bloques.
+// (Se conserva por compatibilidad; el detalle lo da getGranelDisponible.)
 const getSinBloque = async (id_cc, camaras = null) =>
     (await db.query(
         `
@@ -133,7 +139,64 @@ const getSinBloque = async (id_cc, camaras = null) =>
     )).rows[0];
 
 // ----------------------------------------------------------------------------
-// Directo de finca (sin cámara)
+// A granel / sin bloque (fruta RECIBIDA en cámara que no está en bloques)
+// ----------------------------------------------------------------------------
+// Por cámara y lote: lo que hay en la cámara menos lo que ya está armado en
+// tarimas de bloque. Por defecto solo la del cliente; con "todos", la de
+// cualquier cliente. Siempre de la zona y del alcance de cámaras.
+const getGranelDisponible = async (id_cc, todos, camaras = null) =>
+    (await db.query(
+        `
+        WITH inv AS (
+            SELECT v.id_camara, v.nombre_camara, v.id_produccion,
+                   MIN(v.codigo_lote)      AS codigo_lote,
+                   MIN(v.codigo_sku)       AS codigo_sku,
+                   MIN(v.calidad_sku)      AS calidad_sku,
+                   MIN(v.codigo_finca)     AS codigo_finca,
+                   MIN(v.nombre_finca)     AS nombre_finca,
+                   MIN(v.codigo_productor) AS codigo_productor,
+                   MIN(v.id_cc)            AS id_cc,
+                   MIN(v.cliente)          AS cliente,
+                   MIN(v.cedis)            AS cedis,
+                   MIN(v.acronimo_cc)      AS acronimo_cc,
+                   MIN(v.fecha_empaque)    AS fecha_empaque,
+                   MIN(v.fecha_entrega)    AS fecha_entrega,
+                   SUM(v.tarimas_disponibles)::INT AS tarimas,
+                   SUM(v.cajas_disponibles)::INT   AS cajas
+            FROM vw_inventario_disponible v
+            WHERE v.id_produccion IS NOT NULL
+              AND ($2::BOOLEAN OR v.id_cc = $1)
+              AND ($3::INT[] IS NULL OR v.id_camara = ANY($3))
+              AND ${ZONA_PRODUCCION("v.id_produccion", 4)}
+            GROUP BY v.id_camara, v.nombre_camara, v.id_produccion
+        ),
+        blo AS (
+            SELECT t.id_camara, d.id_produccion,
+                   SUM(d.cantidad_cajas)::INT       AS cajas,
+                   COUNT(DISTINCT t.id_tarima)::INT AS tarimas
+            FROM bloques_tarimas t
+            JOIN bloques_fruta b ON b.id_bloque = t.id_bloque
+            JOIN bloques_tarimas_detalle d ON d.id_tarima = t.id_tarima
+            WHERE t.estado = 1 AND b.estado = 1
+            GROUP BY t.id_camara, d.id_produccion
+        )
+        SELECT inv.id_camara, inv.nombre_camara, inv.id_produccion, inv.codigo_lote,
+               inv.codigo_sku, inv.calidad_sku, inv.codigo_finca, inv.nombre_finca,
+               inv.codigo_productor, inv.id_cc, inv.cliente, inv.cedis, inv.acronimo_cc,
+               inv.fecha_empaque, inv.fecha_entrega,
+               (inv.cajas - COALESCE(blo.cajas, 0))::INT              AS cajas_disponibles,
+               GREATEST(inv.tarimas - COALESCE(blo.tarimas, 0), 0)::INT AS tarimas_disponibles,
+               (inv.id_cc IS DISTINCT FROM $1)                         AS de_otro_cliente
+        FROM inv
+        LEFT JOIN blo ON blo.id_camara = inv.id_camara AND blo.id_produccion = inv.id_produccion
+        WHERE inv.cajas - COALESCE(blo.cajas, 0) > 0
+        ORDER BY (inv.id_cc IS DISTINCT FROM $1), inv.fecha_empaque, inv.codigo_lote, inv.nombre_camara
+        `,
+        [id_cc, todos, camaras, zonaActual()]
+    )).rows;
+
+// ----------------------------------------------------------------------------
+// Directo de finca (sin cámara, sin recepción)
 // ----------------------------------------------------------------------------
 // Producción sin cámara con cajas pendientes de despachar. Por defecto solo
 // la del cliente; con "todos", la de cualquier cliente. Siempre de la zona.
@@ -218,6 +281,37 @@ const getOcupacionesLote = async (c, id_camara, id_produccion) =>
         [id_camara, id_produccion]
     )).rows;
 
+// Cajas del lote que siguen armadas en tarimas activas de bloque en la cámara
+const getCajasEnBloque = async (c, id_camara, id_produccion) =>
+    Number(
+        (await c.query(
+            `
+            SELECT COALESCE(SUM(d.cantidad_cajas), 0)::INT AS cajas
+            FROM bloques_tarimas t
+            JOIN bloques_fruta b ON b.id_bloque = t.id_bloque
+            JOIN bloques_tarimas_detalle d ON d.id_tarima = t.id_tarima
+            WHERE t.estado = 1 AND b.estado = 1
+              AND t.id_camara = $1 AND d.id_produccion = $2
+            `,
+            [id_camara, id_produccion]
+        )).rows[0].cajas
+    );
+
+// Producciones de la fruta a granel (para validar cliente y estado).
+// La de otra zona no se regresa: el controller la trata como inexistente.
+const getProduccionesGranel = async (c, ids) =>
+    (await c.query(
+        `
+        SELECT p.id_produccion, p.codigo_lote, p.estado, p.id_cc, cc.cliente, cc.cedis
+        FROM produccion p
+        JOIN fincas f ON f.id_finca = p.id_finca
+        LEFT JOIN cedis_cliente cc ON cc.id_cc = p.id_cc
+        WHERE p.id_produccion = ANY($1::INT[])
+          AND ($2::INT IS NULL OR f.zona = $2)
+        `,
+        [ids, zonaActual()]
+    )).rows;
+
 // Producción directa elegida, bloqueada, con lo pendiente.
 // La de otra zona no se regresa: el controller la trata como inexistente.
 const bloquearDirectas = async (c, ids) =>
@@ -276,10 +370,13 @@ const cerrarBloquesVacios = async (c, ids_bloque) => {
 const despachoTarimasModel = {
     getTarimasDisponibles,
     getSinBloque,
+    getGranelDisponible,
     getDirectoDisponible,
     getClientesDirecto,
     bloquearTarimas,
     getOcupacionesLote,
+    getCajasEnBloque,
+    getProduccionesGranel,
     bloquearDirectas,
     agregarLineaDirecta,
     retirarTarimas,
