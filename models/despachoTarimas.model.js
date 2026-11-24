@@ -32,7 +32,10 @@ const ZONA_PRODUCCION = (columnaProduccion, param) => `
 // Tarimas disponibles para despachar
 // ----------------------------------------------------------------------------
 // Tarimas activas de bloques armados en las cámaras del alcance. Por defecto
-// solo los bloques que tienen al menos una tarima con fruta del cliente.
+// solo las TARIMAS que llevan fruta del cliente (aunque el bloque sea mixto):
+// las de otro cliente se ocultan y se cuentan en ocultas_bloque. Una tarima
+// mixta (cliente + otro) sí se muestra: sube entera y pide confirmar.
+// Con "todos" se ven todas.
 // Zona: la tarima debe llevar fruta de fincas de la zona del usuario.
 const getTarimasDisponibles = async (id_cc, todos, camaras = null) =>
     (await db.query(
@@ -44,7 +47,17 @@ const getTarimasDisponibles = async (id_cc, todos, camaras = null) =>
             up.temperatura_promedio AS ultima_temperatura,
             l.lotes,
             l.cajas::INT AS cajas,
-            l.fecha_empaque
+            l.fecha_empaque,
+            l.del_cliente,
+            CASE WHEN $2::BOOLEAN THEN 0 ELSE (
+                SELECT COUNT(*)::INT FROM bloques_tarimas t3
+                WHERE t3.id_bloque = b.id_bloque AND t3.estado = 1
+                  AND ($3::INT[] IS NULL OR t3.id_camara = ANY($3))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM bloques_tarimas_detalle d3
+                      JOIN produccion p3 ON p3.id_produccion = d3.id_produccion
+                      WHERE d3.id_tarima = t3.id_tarima AND p3.id_cc = $1)
+            ) END AS ocultas_bloque
         FROM bloques_tarimas t
         JOIN bloques_fruta b ON b.id_bloque = t.id_bloque
         JOIN camaras c       ON c.id_camara = t.id_camara
@@ -83,15 +96,7 @@ const getTarimasDisponibles = async (id_cc, todos, camaras = null) =>
         WHERE t.estado = 1 AND b.estado = 1 AND c.estado = 1
           AND l.de_la_zona
           AND ($3::INT[] IS NULL OR t.id_camara = ANY($3))
-          AND (
-              $2::BOOLEAN
-              OR EXISTS (
-                  SELECT 1 FROM bloques_tarimas t2
-                  JOIN bloques_tarimas_detalle d2 ON d2.id_tarima = t2.id_tarima
-                  JOIN produccion p2 ON p2.id_produccion = d2.id_produccion
-                  WHERE t2.id_bloque = b.id_bloque AND t2.estado = 1 AND p2.id_cc = $1
-              )
-          )
+          AND ($2::BOOLEAN OR l.del_cliente)
         ORDER BY l.fecha_empaque NULLS LAST, b.codigo_bloque, t.posicion
         `,
         [id_cc, todos, camaras, zona(), zonaActual()]
