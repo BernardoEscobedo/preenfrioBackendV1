@@ -5,34 +5,34 @@ import { db } from "../database/connection.database.js";
 dotenv.config();
 
 // ============================================================================
-// AUTENTICACIÓN Y PERMISOS POR ROL (v2: nivel + capacidades)
+// AUTENTICACIÓN Y PERMISOS (v3: permisos por usuario)
 // ============================================================================
-// JERARQUÍA INCLUSIVA POR NIVEL
-//   nivel 1 Admin ⊂ 2 Coordinador ⊂ 3 Supervisor ⊂ 4 Operativo
+// El acceso ya NO sale del rol: se asigna a mano por usuario (solo el admin).
+//   usuarios.es_admin   acceso a todo
+//   usuarios_permisos   módulos y acciones ('modulo.accion')
+//   usuarios_zonas      zonas (una o varias)
+//   usuarios_camaras    cámaras (las carga cargarAlcance)
 //
-//   Los guards comparan el NIVEL del rol, no su id. Así los roles nuevos
-//   (coordinadores de transporte, gerente, analista) entran con nivel 2 sin
-//   romper ninguna ruta existente.
+// verifyToken valida la sesión contra la BD EN CADA PETICIÓN y deja:
+//   req.id_usuario   quién hace la petición
+//   req.esAdmin      acceso a todo
+//   req.permisos     Set de claves 'modulo.accion' (admin: todas)
+//   req.zonas        zonas asignadas (admin: todas)
+//   req.id_role      el puesto (solo para mostrar; ya no da permisos)
+//   req.nivel, req.rol, req.usuario   compatibilidad con rutas viejas
 //
-// CAPACIDADES (columnas de la tabla roles)
-//   alcance_total  ve todas las cámaras (cargarAlcance)
-//   solo_lectura   la petición que no sea GET se rechaza AQUÍ, para todo el
-//                  sistema: el analista ve todo y no puede cambiar nada
-//   region         Chiapas / Colima / Tabasco (NULL = todas)
-//   tarifas        NULL · 'ver' · 'capturar' · 'autorizar'
+// Si el admin quita un permiso, deja de valer en la siguiente petición.
 //
-// QUÉ DEJA EN req
-//   req.id_usuario  quién registró cada movimiento
-//   req.id_role     id del rol (esAdmin sigue siendo id_role === 1)
-//   req.nivel       jerarquía para los guards
-//   req.rol         { clave, nivel, alcance_total, solo_lectura, region, tarifas }
-//   req.usuario     payload completo
+// GUARDS
+//   requierePermiso("despachos.despachar", ...)   al menos una de las claves
+//   verifyAdmin                                   solo administrador
 //
-// LA SESIÓN SE VALIDA CONTRA LA BD EN CADA PETICIÓN
-//   Una baja o un cambio de rol surten efecto en la siguiente petición.
+// TRANSICIÓN: verifyCoordinador / verifySupervisor / verifyOperativo y
+// verifyTarifas siguen funcionando por rol en las rutas que todavía no se
+// migran. Cada archivo de routes/ que se migre los cambia por requierePermiso.
 // ============================================================================
 
-/** Niveles. Se conserva el nombre ROLES por compatibilidad con el código. */
+/** Niveles. Se conserva por compatibilidad con rutas que aún no se migran. */
 export const ROLES = {
     ADMIN: 1,
     COORDINADOR: 2,
@@ -40,13 +40,11 @@ export const ROLES = {
     OPERATIVO: 4
 };
 
-/** Respaldo si la BD aún no tiene la columna nivel (antes de la migración). */
+/** Respaldo si la BD no tiene la columna nivel. */
 const NIVEL_POR_ID = { 1: 1, 2: 2, 3: 3, 4: 4, 5: 2, 6: 2, 7: 2, 8: 2, 9: 2 };
 
-/** Peticiones que un rol de solo lectura sí puede hacer aunque no sean GET. */
-const PERMITIDAS_SOLO_LECTURA = [/\/auth\/logout$/, /\/auth\/cambiar-password$/, /\/packing\//];
-
 let columnasRol = null;
+
 const consultaCuenta = async () => {
     if (columnasRol === null) {
         const r = await db.query(
@@ -56,15 +54,17 @@ const consultaCuenta = async () => {
         columnasRol = new Set(r.rows.map((x) => x.column_name));
     }
     const v2 = columnasRol.has("nivel");
-    return v2
-        ? `SELECT u.id_role, u.estado, r.clave, r.nivel, r.alcance_total, r.solo_lectura, r.region, r.tarifas
-           FROM usuarios u LEFT JOIN roles r ON r.id_role = u.id_role
-           WHERE u.id_usuario = $1`
-        : `SELECT u.id_role, u.estado FROM usuarios u WHERE u.id_usuario = $1`;
+    return `SELECT u.id_role, u.estado, u.es_admin,
+                   fn_permisos_usuario(u.id_usuario) AS permisos,
+                   fn_zonas_usuario(u.id_usuario)    AS zonas
+                   ${v2 ? ", r.clave, r.nivel, r.region, r.tarifas" : ""}
+            FROM usuarios u
+            LEFT JOIN roles r ON r.id_role = u.id_role
+            WHERE u.id_usuario = $1`;
 };
 
 // ----------------------------------------------------------------------------
-// verifyToken — valida la sesión
+// verifyToken — valida la sesión y carga los permisos
 // ----------------------------------------------------------------------------
 export const verifyToken = async (req, res, next) => {
     // ---- 1) El token ----
@@ -87,7 +87,7 @@ export const verifyToken = async (req, res, next) => {
         return res.status(401).json({ error: "El token no contiene los datos de sesión esperados" });
     }
 
-    // ---- 2) La cuenta y su rol, contra la BD ----
+    // ---- 2) La cuenta y sus permisos, contra la BD ----
     try {
         const result = await db.query(await consultaCuenta(), [idUsuario]);
         const cuenta = result.rows[0];
@@ -98,29 +98,23 @@ export const verifyToken = async (req, res, next) => {
 
         const idRole = Number(cuenta.id_role);
         const nivel = Number(cuenta.nivel ?? NIVEL_POR_ID[idRole] ?? 4);
+        const esAdmin = Boolean(cuenta.es_admin);
 
         req.id_usuario = Number(idUsuario);
         req.id_role = idRole;
         req.nivel = nivel;
+        req.esAdmin = esAdmin;
+        req.permisos = new Set(cuenta.permisos ?? []);
+        req.zonas = (cuenta.zonas ?? []).map(Number);
         req.rol = {
             clave: cuenta.clave ?? null,
             nivel,
-            // Sin migración: admin y coordinador conservan el alcance total
-            alcance_total: cuenta.alcance_total ?? [1, 2].includes(idRole),
-            solo_lectura: Boolean(cuenta.solo_lectura),
+            alcance_total: esAdmin,
+            solo_lectura: false,
             region: cuenta.region ?? null,
-            tarifas: cuenta.tarifas ?? (idRole === 1 ? "autorizar" : null)
+            tarifas: cuenta.tarifas ?? (esAdmin ? "autorizar" : null)
         };
-        req.usuario = { ...payload, id_role: idRole, nivel };
-
-        // ---- 3) Solo lectura: nada que no sea consultar ----
-        if (req.rol.solo_lectura && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
-            const ruta = req.originalUrl.split("?")[0];
-            if (!PERMITIDAS_SOLO_LECTURA.some((r) => r.test(ruta))) {
-                return res.status(403).json({ error: "Tu rol es de solo lectura: puedes consultar, pero no registrar ni modificar." });
-            }
-        }
-
+        req.usuario = { ...payload, id_role: idRole, nivel, es_admin: esAdmin };
         next();
     } catch (error) {
         console.error("Error al validar la sesión contra la BD:", error);
@@ -129,33 +123,48 @@ export const verifyToken = async (req, res, next) => {
 };
 
 // ----------------------------------------------------------------------------
-// Guards por nivel
+// Guards por permiso (los nuevos)
+// ----------------------------------------------------------------------------
+/** ¿El usuario de la petición tiene la clave? (el admin siempre) */
+export const tienePermiso = (req, clave) => Boolean(req.esAdmin || req.permisos?.has(clave));
+
+/** Al menos una de las claves. */
+export const requierePermiso =
+    (...claves) =>
+    (req, res, next) => {
+        if (!req.permisos) return res.status(401).json({ error: "Sesión no válida" });
+        if (req.esAdmin || claves.some((c) => req.permisos.has(c))) return next();
+        return res.status(403).json({ error: "No tienes permiso para esta acción. Pídelo al administrador." });
+    };
+
+/** Solo el administrador. */
+export const verifyAdmin = (req, res, next) =>
+    req.esAdmin ? next() : res.status(403).json({ error: "Solo el administrador puede hacer esto" });
+
+// ----------------------------------------------------------------------------
+// Guards por nivel (TRANSICIÓN: rutas que todavía no se migran)
 // ----------------------------------------------------------------------------
 const guardDeRol = (nivelMinimo, etiqueta) => (req, res, next) => {
     if (!req.nivel) return res.status(401).json({ error: "Sesión no válida" });
-    if (req.nivel <= nivelMinimo) return next();
+    if (req.esAdmin || req.nivel <= nivelMinimo) return next();
     return res.status(403).json({ error: `Necesitas permisos de ${etiqueta} para esta acción` });
 };
 
-export const verifyAdmin       = guardDeRol(ROLES.ADMIN, "administrador");
 export const verifyCoordinador = guardDeRol(ROLES.COORDINADOR, "coordinador");
-export const verifySupervisor  = guardDeRol(ROLES.SUPERVISOR, "supervisor");
-export const verifyOperativo   = guardDeRol(ROLES.OPERATIVO, "operativo");
+export const verifySupervisor = guardDeRol(ROLES.SUPERVISOR, "supervisor");
+export const verifyOperativo = guardDeRol(ROLES.OPERATIVO, "operativo");
 
-// ----------------------------------------------------------------------------
-// Guard de tarifas
-// ----------------------------------------------------------------------------
-//   verifyTarifas("ver")        ver · capturar · autorizar
-//   verifyTarifas("capturar")   capturar · autorizar
-//   verifyTarifas("autorizar")  autorizar (gerente y admin)
 const ORDEN_TARIFAS = { ver: 1, capturar: 2, autorizar: 3 };
+
 export const verifyTarifas = (minimo) => (req, res, next) => {
+    if (req.esAdmin) return next();
     const propio = ORDEN_TARIFAS[req.rol?.tarifas] ?? 0;
     if (propio >= ORDEN_TARIFAS[minimo]) return next();
     return res.status(403).json({
-        error: minimo === "autorizar"
-            ? "Solo el gerente de logística puede autorizar, rechazar o corregir tarifas"
-            : "Tu rol no tiene acceso a las tarifas logísticas"
+        error:
+            minimo === "autorizar"
+                ? "Solo el gerente de logística puede autorizar, rechazar o corregir tarifas"
+                : "Tu rol no tiene acceso a las tarifas logísticas"
     });
 };
 

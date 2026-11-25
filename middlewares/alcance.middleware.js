@@ -3,50 +3,39 @@ import { sumarTemporales } from "../utils/alcanceTemporales.js";
 import { correrConZona } from "../utils/contextoZona.js";
 
 // ============================================================================
-// ALCANCE POR CÁMARA Y POR ZONA
+// ALCANCE POR CÁMARA Y POR ZONA (v4: permisos por usuario)
 // ============================================================================
-// El personal de Doña Nelly no debe ver lo de Fortaleza, ni al revés. Quien
-// tiene alcance total ve todas las plantas.
+// Ya no lo decide el rol:
+//   · Administrador: todas las zonas y todas las cámaras.
+//   · Los demás: las ZONAS y CÁMARAS que el admin les asignó (Usuarios ›
+//     Permisos). Sin zonas no ven información operativa; sin cámaras no ven
+//     datos de cámara.
 //
-// v2 · EL ALCANCE TOTAL LO DECIDE EL ROL (roles.alcance_total)
-//   Admin, coordinador de preenfrío, gerente y analista: todas las cámaras.
-//   Coordinadores de transporte, supervisores y operativos: las cámaras que
-//   tengan asignadas (fn_camaras_usuario).
-//
-// v3 · ZONA (empleados.id_zona → zonas)
-//   Además de las cámaras, cada usuario ve solo lo de SU zona: producción
-//   por la finca (fincas.zona) y cámaras por camaras.id_zona. Admin,
-//   gerente y analista ven todas. La zona se deja en req.zona y en el
-//   contexto de la petición (utils/contextoZona.js).
+// Producción sin cámara (para asignarle preenfrío o planear el flete): la
+// ve quien tiene "produccion.asignar_camara" o "produccion.planear_flete".
 //
 // VALORES DE req.camaras
-//   null    → sin restricción
-//   [1, 2]  → solo esas cámaras
-//   []      → no ve nada (usuario sin asignación vigente)
+//   null    → sin restricción (admin)
+//   [1, 2]  → solo esas cámaras (más sus cajas temporales)
+//   []      → no ve nada
 //
-// Requiere que verifyToken haya corrido antes (deja req.rol).
+// Requiere verifyToken antes (deja req.esAdmin, req.permisos, req.zonas).
 // ============================================================================
 
-// Ven todas las zonas: admin, gerente y analista de logística
-const ROLES_TODAS_LAS_ZONAS = [1, 8, 9];
-// Ven también la producción SIN cámara de su zona: coordinadores de transporte
-const ROLES_VEN_SIN_CAMARA = [5, 6, 7];
+let zonasActivas = null;
+let zonasLeidas = 0;
 
-const zonaDelUsuario = async (id_usuario, id_role) => {
-    if (ROLES_TODAS_LAS_ZONAS.includes(Number(id_role))) return null;
-    const r = await db.query(
-        `SELECT e.id_zona
-         FROM usuarios u JOIN empleados e ON e.id_empleado = u.id_empleado
-         WHERE u.id_usuario = $1`,
-        [id_usuario]
-    );
-    const zona = Number(r.rows[0]?.id_zona);
-    if (!zona) {
-        console.warn(`[alcance] Usuario ${id_usuario} sin zona en su empleado: no verá producción.`);
-        return 0; // ninguna finca ni cámara tiene zona 0
+// Cuántas zonas activas hay (cache de 5 minutos)
+const totalZonas = async () => {
+    if (zonasActivas === null || Date.now() - zonasLeidas > 5 * 60 * 1000) {
+        const r = await db.query(`SELECT COUNT(*)::INT AS n FROM zonas WHERE estado = 1`);
+        zonasActivas = Number(r.rows[0]?.n ?? 0);
+        zonasLeidas = Date.now();
     }
-    return zona;
+    return zonasActivas;
 };
+
+const PERMISOS_VEN_SIN_CAMARA = ["produccion.asignar_camara", "produccion.planear_flete"];
 
 export const cargarAlcance = async (req, res, next) => {
     try {
@@ -55,13 +44,33 @@ export const cargarAlcance = async (req, res, next) => {
             return res.status(401).json({ error: "No se pudo identificar al usuario de la sesión" });
         }
 
-        req.zona = await zonaDelUsuario(id_usuario, req.id_role);
+        const esAdmin = Boolean(req.esAdmin);
+        const zonas = esAdmin ? null : [...new Set((req.zonas ?? []).map(Number))];
+
+        // Una sola zona para los modelos que aún no manejan varias
+        let zona;
+        if (zonas === null) zona = null;
+        else if (zonas.length === 0) zona = 0;
+        else if (zonas.length >= (await totalZonas())) zona = null;
+        else {
+            zona = zonas[0];
+            if (zonas.length > 1) {
+                console.warn(`[alcance] Usuario ${id_usuario} con varias zonas (${zonas.join(", ")}): los módulos sin migrar solo filtran la zona ${zona}.`);
+            }
+        }
+        if (zonas !== null && zonas.length === 0) {
+            console.warn(`[alcance] Usuario ${id_usuario} sin zonas asignadas: no verá información operativa.`);
+        }
+
+        req.zona = zona;
+        req.zonasAlcance = zonas;
         const contexto = {
-            zona: req.zona,
-            verSinCamara: Boolean(req.rol?.alcance_total) || ROLES_VEN_SIN_CAMARA.includes(Number(req.id_role))
+            zona,
+            zonas,
+            verSinCamara: esAdmin || PERMISOS_VEN_SIN_CAMARA.some((p) => req.permisos?.has(p))
         };
 
-        if (req.rol?.alcance_total) {
+        if (esAdmin) {
             req.camaras = null;
             req.alcanceTotal = true;
             return correrConZona(contexto, () => next());
@@ -72,14 +81,14 @@ export const cargarAlcance = async (req, res, next) => {
         req.alcanceTotal = false;
 
         if (req.camaras.length === 0) {
-            console.warn(`[alcance] Usuario ${id_usuario} (rol ${req.id_role}) sin cámaras asignadas: no verá datos de cámara.`);
+            console.warn(`[alcance] Usuario ${id_usuario} sin cámaras asignadas: no verá datos de cámara.`);
         }
 
         req.camaras = await sumarTemporales(req.camaras);
         correrConZona(contexto, () => next());
     } catch (error) {
         console.error("Error al cargar el alcance del usuario:", error);
-        res.status(500).json({ error: "Error al determinar las cámaras del usuario" });
+        res.status(500).json({ error: "Error al determinar las zonas y cámaras del usuario" });
     }
 };
 
@@ -98,7 +107,6 @@ export const validarCamaraEnAlcance = (origen = "params", campo = "id_camara") =
     const id = Number(valor);
     if (isNaN(id)) return res.status(400).json({ error: `El campo "${campo}" debe ser numérico` });
     if (!req.camaras.includes(id)) return res.status(403).json({ error: "No tienes acceso a esa cámara" });
-
     next();
 };
 
