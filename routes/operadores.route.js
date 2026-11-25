@@ -6,50 +6,50 @@ import {
     validarIdOperador
 } from "../middlewares/operadores.middleware.js";
 import { conservarCampos } from "../middlewares/conservar.middleware.js";
-import {
-    verifyToken,
-    verifyCoordinador,
-    verifyOperativo
-} from "../middlewares/jwt.middleware.js";
+import { verifyToken, requierePermiso } from "../middlewares/jwt.middleware.js";
 
 const router = Router();
 
 // ============================================================================
-// OPERADORES
-// ver = operativo+ · crear/editar/baja = coordinador+
+// OPERADORES  ·  v3 permisos por usuario
+//   ver     cat_operadores.ver  ó  despachos.ver / costos.ver / cat_transportes.ver
+//   editar  cat_operadores.editar
+//   baja    cat_operadores.baja
 // ============================================================================
-// Sin cargarAlcance: un operador recoge en cualquier planta.
+// Sin cargarAlcance: trabaja para todas las plantas.
+// La lectura también la abren los módulos que usan este catálogo en sus
+// dropdowns.
+//
+// El duplicado se mide por celular.
 //
 // FILTROS DEL LISTADO
-//   ?estado=1             solo activos (para dropdowns)
-//   ?id_linea_fletera=3   operadores de una línea
-//   ?buscar=texto         nombre, celular o línea
+//   ?estado=1   ?id_linea_fletera=3   ?buscar=texto (nombre, celular o línea)
 // ============================================================================
 
-// ---- Consultas ----
-router.get("/", verifyToken, verifyOperativo, operadoresController.getOperadores);
+const ver = [verifyToken, requierePermiso("cat_operadores.ver", "despachos.ver", "costos.ver", "cat_transportes.ver")];
+const editar = [verifyToken, requierePermiso("cat_operadores.editar")];
+const baja = [verifyToken, requierePermiso("cat_operadores.baja")];
 
-router.get("/:id", verifyToken, verifyOperativo, validarIdOperador, operadoresController.getOperadorById);
+// ---- Consultas ----
+router.get("/", ...ver, operadoresController.getOperadores);
+router.get("/:id", ...ver, validarIdOperador, operadoresController.getOperadorById);
 
 // ---- Alta y edición ----
-// El duplicado se mide por celular.
-router.post("/", verifyToken, verifyCoordinador, validarOperador, operadoresController.createOperador);
+router.post("/", ...editar, validarOperador, operadoresController.createOperador);
 
 // conservarCampos va ANTES del validador: si el formulario no manda
-// 'estado', se conserva el actual en vez de reactivar al operador.
+// 'estado', se conserva el actual en vez de reactivar el registro.
 router.put(
     "/:id",
-    verifyToken,
-    verifyCoordinador,
+    ...editar,
     validarIdOperador,
     conservarCampos(operadoresModel.getOperadorById, ["estado"]),
     validarOperador,
     operadoresController.updateOperador
 );
 
-// ---- Baja ----
-router.delete("/:id", verifyToken, verifyCoordinador, validarIdOperador, operadoresController.bajaOperador);
-
-router.patch("/:id/reactivar", verifyToken, verifyCoordinador, validarIdOperador, operadoresController.reactivarOperador);
+// ---- Baja lógica ----
+router.delete("/:id", ...baja, validarIdOperador, operadoresController.bajaOperador);
+router.patch("/:id/reactivar", ...baja, validarIdOperador, operadoresController.reactivarOperador);
 
 export default router;

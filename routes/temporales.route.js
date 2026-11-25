@@ -3,12 +3,15 @@ import { temporalesController as c } from "../controllers/temporales.controller.
 import { validarReubicar, validarIdTemporal } from "../middlewares/temporales.middleware.js";
 import { cargarAlcance } from "../middlewares/alcance.middleware.js";
 import { ampliarAlcanceTemporales } from "../utils/alcanceTemporales.js";
-import { verifyToken, verifyOperativo } from "../middlewares/jwt.middleware.js";
+import { verifyToken, requierePermiso } from "../middlewares/jwt.middleware.js";
 
 const router = Router();
 
 // ============================================================================
-// CAJAS TEMPORALES (resguardo en caja de línea fletera) · operativo+
+// CAJAS TEMPORALES (resguardo en caja de línea fletera)  ·  v3
+//   cola.reubicar        reubicar fruta y cerrar cajas (y consultar)
+//   cola.ver             consultar cajas abiertas y su fruta
+//   recepciones.recibir  consultar dónde recibir si la cámara está parada
 // ============================================================================
 // Una caja es una cámara temporal (tipo 3): la fruta sigue en el inventario.
 //
@@ -20,13 +23,15 @@ const router = Router();
 //   POST /:id/cerrar               cerrar una caja vacía
 // ============================================================================
 
-const base = [verifyToken, verifyOperativo, cargarAlcance, ampliarAlcanceTemporales];
+const con = (...claves) => [verifyToken, requierePermiso(...claves), cargarAlcance, ampliarAlcanceTemporales];
+const consultar = con("cola.reubicar", "cola.ver");
+const reubicar = con("cola.reubicar");
 
-router.get("/", ...base, c.getAbiertas);
-router.get("/destinos", ...base, c.getDestinos);
-router.get("/recepcion/:id_camara", ...base, c.getDestinosRecepcion);
-router.post("/reubicar", ...base, validarReubicar, c.reubicar);
-router.get("/:id/fruta", ...base, validarIdTemporal, c.getFruta);
-router.post("/:id/cerrar", ...base, validarIdTemporal, c.cerrar);
+router.get("/", ...consultar, c.getAbiertas);
+router.get("/destinos", ...reubicar, c.getDestinos);
+router.get("/recepcion/:id_camara", ...con("cola.reubicar", "recepciones.recibir"), c.getDestinosRecepcion);
+router.post("/reubicar", ...reubicar, validarReubicar, c.reubicar);
+router.get("/:id/fruta", ...consultar, validarIdTemporal, c.getFruta);
+router.post("/:id/cerrar", ...reubicar, validarIdTemporal, c.cerrar);
 
 export default router;

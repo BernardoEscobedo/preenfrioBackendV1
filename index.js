@@ -121,7 +121,6 @@ app.use(`${API}/zonas`, zonasRouter);
 app.use(`${API}/fletes-planeados`, fletesPlaneadosRouter);
 app.use(`${API}/tarifas`, tarifasRouter);
 app.use(`${API}/motivos-desviacion`, motivosRouter);
-app.use(`${API}/motivos-desviacion`, motivosRouter);
 app.use(`${API}/costos-transporte`, costosTransporteRouter);
 app.use(`${API}/permisos`, permisosRouter);
 

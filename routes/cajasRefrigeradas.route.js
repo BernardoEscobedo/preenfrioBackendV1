@@ -6,53 +6,50 @@ import {
     validarIdCajaRefrigerada
 } from "../middlewares/cajasRefrigeradas.middleware.js";
 import { conservarCampos } from "../middlewares/conservar.middleware.js";
-import {
-    verifyToken,
-    verifyCoordinador,
-    verifyOperativo
-} from "../middlewares/jwt.middleware.js";
+import { verifyToken, requierePermiso } from "../middlewares/jwt.middleware.js";
 
 const router = Router();
 
 // ============================================================================
-// CAJAS REFRIGERADAS
-// ver = operativo+ · crear/editar/baja = coordinador+
+// CAJAS REFRIGERADAS  ·  v3 permisos por usuario
+//   ver     cat_cajas.ver  ó  despachos.ver / costos.ver / cat_transportes.ver
+//   editar  cat_cajas.editar
+//   baja    cat_cajas.baja
 // ============================================================================
-// Sin cargarAlcance: una caja recoge en cualquier planta.
+// Sin cargarAlcance: trabaja para todas las plantas.
+// La lectura también la abren los módulos que usan este catálogo en sus
+// dropdowns.
 //
-// La inspección de inocuidad NO se registra aquí: es por despacho
-// (PATCH /despachos/:id/inocuidad).
+// El duplicado se mide por placas. La inocuidad va por despacho (PATCH /despachos/:id/inocuidad).
 //
 // FILTROS DEL LISTADO
-//   ?estado=1             solo activas (para dropdowns)
-//   ?id_linea_fletera=3   cajas de una línea
-//   ?buscar=texto         placas, número económico o línea
+//   ?estado=1   ?id_linea_fletera=3   ?buscar=texto (placas, número económico o línea)
 // ============================================================================
 
-// ---- Consultas ----
-router.get("/", verifyToken, verifyOperativo, cajasRefrigeradasController.getCajas);
+const ver = [verifyToken, requierePermiso("cat_cajas.ver", "despachos.ver", "costos.ver", "cat_transportes.ver")];
+const editar = [verifyToken, requierePermiso("cat_cajas.editar")];
+const baja = [verifyToken, requierePermiso("cat_cajas.baja")];
 
-router.get("/:id", verifyToken, verifyOperativo, validarIdCajaRefrigerada, cajasRefrigeradasController.getCajaById);
+// ---- Consultas ----
+router.get("/", ...ver, cajasRefrigeradasController.getCajas);
+router.get("/:id", ...ver, validarIdCajaRefrigerada, cajasRefrigeradasController.getCajaById);
 
 // ---- Alta y edición ----
-// El duplicado se mide por placas, ignorando guiones y espacios.
-router.post("/", verifyToken, verifyCoordinador, validarCajaRefrigerada, cajasRefrigeradasController.createCaja);
+router.post("/", ...editar, validarCajaRefrigerada, cajasRefrigeradasController.createCaja);
 
 // conservarCampos va ANTES del validador: si el formulario no manda
-// 'estado', se conserva el actual en vez de reactivar la caja.
+// 'estado', se conserva el actual en vez de reactivar el registro.
 router.put(
     "/:id",
-    verifyToken,
-    verifyCoordinador,
+    ...editar,
     validarIdCajaRefrigerada,
     conservarCampos(cajasRefrigeradasModel.getCajaById, ["estado"]),
     validarCajaRefrigerada,
     cajasRefrigeradasController.updateCaja
 );
 
-// ---- Baja ----
-router.delete("/:id", verifyToken, verifyCoordinador, validarIdCajaRefrigerada, cajasRefrigeradasController.bajaCaja);
-
-router.patch("/:id/reactivar", verifyToken, verifyCoordinador, validarIdCajaRefrigerada, cajasRefrigeradasController.reactivarCaja);
+// ---- Baja lógica ----
+router.delete("/:id", ...baja, validarIdCajaRefrigerada, cajasRefrigeradasController.bajaCaja);
+router.patch("/:id/reactivar", ...baja, validarIdCajaRefrigerada, cajasRefrigeradasController.reactivarCaja);
 
 export default router;

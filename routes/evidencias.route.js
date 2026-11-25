@@ -7,39 +7,51 @@ import {
     validarIdEvidencia
 } from "../middlewares/evidencias.middleware.js";
 import { cargarAlcance } from "../middlewares/alcance.middleware.js";
-import {
-    verifyToken,
-    verifyCoordinador,
-    verifyOperativo
-} from "../middlewares/jwt.middleware.js";
+import { verifyToken, requierePermiso } from "../middlewares/jwt.middleware.js";
 
 const router = Router();
 
 // ============================================================================
-// EVIDENCIAS · FOTOS Y VIDEOS EN SHAREPOINT
-// ver/subir = operativo+ · eliminar = coordinador+ (con reglas extra)
+// EVIDENCIAS · FOTOS Y VIDEOS EN SHAREPOINT  ·  v3 permisos por usuario
 // ============================================================================
-// :origen = despachos | pulpeos
+// :origen = despachos | pulpeos. El permiso depende del origen:
+//
+//                 despachos              pulpeos
+//   ver           despachos.ver          pulpeos.ver
+//   subir         despachos.despachar    pulpeos.pulpear
+//   eliminar      despachos.corregir     (solo admin, lo decide el controller)
 //
 // FLUJO DE CARGA (el archivo nunca pasa por este servidor)
 //   1. POST /:origen/:id/sesion     → upload_url + token_carga
 //   2. PUT directo a upload_url     → SharePoint devuelve el "id" del archivo
 //   3. POST /confirmar              → { token_carga, item_id }
 //
-// SUBIR ES OPERATIVO: quien toma la foto del camión cargado o del
-// termómetro es quien está en el andén.
-//
-// ELIMINAR tiene reglas extra en el controller:
-//   · despacho en borrador → coordinador+
+// ELIMINAR conserva las reglas extra del controller:
+//   · despacho en borrador → con permiso
 //   · despacho cerrado     → solo admin
 //   · pulpeo               → solo admin
 // ============================================================================
 
-// Va antes de las rutas con :origen para que "confirmar" no se tome como origen
+const PERMISOS = {
+    ver: { despachos: "despachos.ver", pulpeos: "pulpeos.ver" },
+    subir: { despachos: "despachos.despachar", pulpeos: "pulpeos.pulpear" },
+    eliminar: { despachos: "despachos.corregir", pulpeos: null }
+};
+
+// Elige la clave según :origen y la pasa a requierePermiso. Va DESPUÉS de
+// validarOrigen, así req.params.origen ya es válido. Si el origen no tiene
+// clave (eliminar pulpeo), solo pasa el admin.
+const permisoPorOrigen = (accion) => (req, res, next) => {
+    const clave = PERMISOS[accion][req.params.origen] ?? "__solo_admin__";
+    return requierePermiso(clave)(req, res, next);
+};
+
+// Paso 3: el origen viaja dentro del token de carga; basta con poder subir
+// en cualquiera de los dos. El controller valida el token.
 router.post(
     "/confirmar",
     verifyToken,
-    verifyOperativo,
+    requierePermiso("despachos.despachar", "pulpeos.pulpear"),
     cargarAlcance,
     validarConfirmacion,
     evidenciasController.confirmarCarga
@@ -49,9 +61,9 @@ router.post(
 router.get(
     "/:origen/archivo/:id_evidencia/url",
     verifyToken,
-    verifyOperativo,
-    cargarAlcance,
     validarOrigen,
+    permisoPorOrigen("ver"),
+    cargarAlcance,
     validarIdEvidencia,
     evidenciasController.obtenerUrl
 );
@@ -59,9 +71,9 @@ router.get(
 router.delete(
     "/:origen/archivo/:id_evidencia",
     verifyToken,
-    verifyCoordinador,
-    cargarAlcance,
     validarOrigen,
+    permisoPorOrigen("eliminar"),
+    cargarAlcance,
     validarIdEvidencia,
     evidenciasController.eliminar
 );
@@ -70,9 +82,9 @@ router.delete(
 router.get(
     "/:origen/:id",
     verifyToken,
-    verifyOperativo,
-    cargarAlcance,
     validarOrigen,
+    permisoPorOrigen("ver"),
+    cargarAlcance,
     validarIdEvidencia,
     evidenciasController.listar
 );
@@ -83,9 +95,9 @@ router.get(
 router.post(
     "/:origen/:id/sesion",
     verifyToken,
-    verifyOperativo,
-    cargarAlcance,
     validarOrigen,
+    permisoPorOrigen("subir"),
+    cargarAlcance,
     validarIdEvidencia,
     validarSolicitudCarga,
     evidenciasController.crearSesion

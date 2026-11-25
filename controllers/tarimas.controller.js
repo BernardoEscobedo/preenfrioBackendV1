@@ -67,6 +67,7 @@ const responderError = (res, error, contexto) => {
     if (error instanceof ErrorNegocio) return res.status(error.status).json({ error: error.message });
     console.error(`Error al ${contexto}:`, error);
     if (error.code === "P0001") return res.status(409).json({ error: error.message });
+    if (error.code === "23514") return res.status(400).json({ error: error.message });
     if (error.code === "23505") return res.status(409).json({ error: "Esa posición o ese lote ya están registrados en la tarima" });
     if (error.code === "23503") return res.status(409).json({ error: "El bloque, la cámara o el lote indicados no existen" });
     res.status(500).json({ error: `Error al ${contexto}` });
@@ -160,6 +161,29 @@ const validarLotes = async (client, id_camara, tarimas) => {
 };
 
 // ----------------------------------------------------------------------------
+// Tope de cajas por tarima (sku_pt.cajas_por_tarima)
+// ----------------------------------------------------------------------------
+// 48 regla general · 42 Plantain · 54 Japón · 0 granel (sin tope por SKU).
+// Si la tarima mezcla SKU con topes distintos, manda el MENOR: es el que
+// físicamente limita la estiba.
+// La BD lo vuelve a revisar con trg_tope_cajas_tarima; esto es para dar un
+// mensaje claro antes de que truene.
+const validarTopes = async (client, tarimas) => {
+    const ids = [...new Set(tarimas.flatMap((t) => t.lotes.map((l) => l.id_produccion)))];
+    const topes = new Map((await m.topesLotes(client, ids)).map((r) => [Number(r.id_produccion), r]));
+    for (const t of tarimas) {
+        const conTope = t.lotes.map((l) => topes.get(l.id_produccion)).filter((r) => r && Number(r.cajas_por_tarima) > 0);
+        if (!conTope.length) continue;
+        const menor = conTope.reduce((a, b) => (Number(b.cajas_por_tarima) < Number(a.cajas_por_tarima) ? b : a));
+        const tope = Number(menor.cajas_por_tarima);
+        const cajas = t.lotes.reduce((s, l) => s + Number(l.cantidad_cajas), 0);
+        if (cajas > tope) {
+            falla(`Tarima ${t.posicion}: ${cajas} cajas. El SKU ${String(menor.codigo_sku).trim()} lleva máximo ${tope} por tarima`, 400);
+        }
+    }
+};
+
+// ----------------------------------------------------------------------------
 // POST /api/preenfrio/tarimas/bloques
 // ----------------------------------------------------------------------------
 const armarBloque = async (req, res) => {
@@ -178,6 +202,7 @@ const armarBloque = async (req, res) => {
             if (t.posicion > posiciones) falla(`El bloque es de ${posiciones} tarimas: no existe la posición ${t.posicion}`);
         }
         await validarLotes(client, id_camara, tarimas);
+        await validarTopes(client, tarimas);
 
         let codigo = codigo_bloque;
         if (codigo && (await m.existeCodigo(client, codigo))) falla(`El código ${codigo} ya existe`);
@@ -232,6 +257,7 @@ const agregarTarimas = async (req, res) => {
             if (await m.posicionOcupada(client, bloque.id_bloque, t.posicion)) falla(`La posición ${t.posicion} ya tiene tarima`);
         }
         await validarLotes(client, bloque.id_camara, tarimas);
+        await validarTopes(client, tarimas);
 
         const ahora = await m.ahoraLocal(client);
         for (const t of tarimas) {

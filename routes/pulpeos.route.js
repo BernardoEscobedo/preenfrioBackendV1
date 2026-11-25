@@ -6,106 +6,51 @@ import {
     validarIdPulpeo
 } from "../middlewares/pulpeos.middleware.js";
 import { cargarAlcance } from "../middlewares/alcance.middleware.js";
-import {
-    verifyToken,
-    verifyCoordinador,
-    verifySupervisor,
-    verifyOperativo
-} from "../middlewares/jwt.middleware.js";
+import { verifyToken, requierePermiso } from "../middlewares/jwt.middleware.js";
 
 const router = Router();
 
 // ============================================================================
-// PULPEOS — CONTROL DE TEMPERATURA
-// ver/registrar = operativo+ · editar = supervisor+ · cancelar = coordinador+
+// PULPEOS — CONTROL DE TEMPERATURA  ·  v3 permisos por usuario
+//   pulpeos.ver       consultas, pendientes y curva
+//   pulpeos.pulpear   registrar y editar número/observaciones
+//   pulpeos.cancelar  cancelar / reactivar una lectura
 // ============================================================================
-// El pulpeo mide temperatura DENTRO de la fruta: el termómetro de aguja
-// entra a la pulpa, no mide el aire de la cámara. Es el dato que respalda
-// la cadena de frío ante el cliente.
+// ⚠️ 'pulpeos.cancelar' es NUEVA: corre permisos_faltantes_v3.sql.
 //
-// POR QUÉ REGISTRAR ES OPERATIVO
-//   Se toma cada pocas horas durante todo el ciclo, incluidas las
-//   madrugadas. Quien tiene el termómetro en la mano es el operativo de
-//   turno. Si exigiera un rol superior, las mediciones se anotarían en
-//   papel — y el papel se pierde justo cuando hay un reclamo.
+// CANCELAR va aparte: saca la lectura de la evidencia de cadena de frío.
+// Puede ser legítimo (termómetro descalibrado), pero también es la forma de
+// desaparecer una medición incómoda.
 //
-// POR QUÉ CANCELAR SUBE A COORDINADOR
-//   Cancelar una lectura la saca de la evidencia. Puede ser legítimo (un
-//   termómetro descalibrado), pero también es la forma de hacer desaparecer
-//   una medición incómoda. No es decisión de piso.
+// LAS TEMPERATURAS NO SE EDITAN: el PUT solo toca número y observaciones.
+// Si la medición estuvo mal, se cancela y se toma otra.
 //
-// LAS TEMPERATURAS NO SE EDITAN
-//   Una lectura es un hecho puntual, no un dato corregible. El PUT solo
-//   toca número y observaciones. Si la medición estuvo mal, se cancela y se
-//   toma otra: así queda rastro de la corrección en lugar de borrarla.
-//
-// EL ALCANCE
-//   Se resuelve por las cámaras donde está la fruta del bloque, igual que
-//   en el módulo de bloques. No se usa validarCamaraEnAlcance porque
-//   ninguna acción recibe un id_camara en el body.
+// El alcance se resuelve por las cámaras donde está la fruta del bloque.
 // ============================================================================
 
-// ---- Consultas ----
-// Las rutas con prefijo fijo van ANTES de "/:id".
+const con = (clave) => [verifyToken, requierePermiso(clave), cargarAlcance];
+const ver = con("pulpeos.ver");
+const pulpear = con("pulpeos.pulpear");
+const cancelar = con("pulpeos.cancelar");
 
-// ⭐ Bloques que necesitan medición: nunca pulpeados, sin lectura reciente,
-// o fuera de objetivo. Es el reporte de pendientes del turno.
-//   ?horas=4   umbral de horas sin medición (4 por defecto)
-router.get("/pendientes", verifyToken, verifyOperativo, cargarAlcance, pulpeosController.getPendientes);
-
-// ⭐ Curva de enfriamiento de un bloque: todas las mediciones en orden, con
-// las horas transcurridas desde el armado y cuánto bajó entre una y otra.
-// Es el gráfico que demuestra la cadena de frío ante el cliente.
-router.get("/curva/:id_bloque", verifyToken, verifyOperativo, cargarAlcance, pulpeosController.getCurva);
-
-// Listado general.
-//   ?id_bloque=3          ?estado=1
-//   ?fuera_de_objetivo=1  solo las que no alcanzaron su objetivo
-//   ?fecha_desde=...      ?fecha_hasta=...
-router.get("/", verifyToken, verifyOperativo, cargarAlcance, pulpeosController.getPulpeos);
-
-// Devuelve el pulpeo con su desglose por proceso.
-router.get("/:id", verifyToken, verifyOperativo, cargarAlcance, validarIdPulpeo, pulpeosController.getPulpeoById);
+// ---- Consultas ----  (prefijos fijos ANTES de "/:id")
+// Bloques que necesitan medición.   ?horas=4
+router.get("/pendientes", ...ver, pulpeosController.getPendientes);
+// Curva de enfriamiento de un bloque
+router.get("/curva/:id_bloque", ...ver, pulpeosController.getCurva);
+//   ?id_bloque=3   ?estado=1   ?fuera_de_objetivo=1   ?fecha_desde=   ?fecha_hasta=
+router.get("/", ...ver, pulpeosController.getPulpeos);
+router.get("/:id", ...ver, validarIdPulpeo, pulpeosController.getPulpeoById);
 
 // ---- Registrar ----
-// El pulpeo y su detalle se guardan EN TRANSACCIÓN: un pulpeo sin detalle
-// cuando el bloque mezcla lotes es una medición que no se puede atribuir, y
-// un detalle huérfano no significa nada.
-//
-// El controller valida que cada línea del detalle corresponda a un proceso
-// que realmente está en el bloque: medir fruta que no está en el montón
-// contaminaría la evidencia.
-//
-// numero_pulpeo es opcional: si no viene, se calcula el siguiente de la
-// secuencia del bloque.
-//
-// id_usuario sale del token, nunca del body: es quien firma la medición.
-router.post(
-    "/",
-    verifyToken,
-    verifyOperativo,
-    cargarAlcance,
-    validarPulpeo,
-    pulpeosController.createPulpeo
-);
+// Pulpeo y detalle en TRANSACCIÓN. id_usuario sale del token.
+router.post("/", ...pulpear, validarPulpeo, pulpeosController.createPulpeo);
 
-// ---- Editar ----
-// Solo número y observaciones. Las temperaturas son evidencia.
-router.put(
-    "/:id",
-    verifyToken,
-    verifySupervisor,
-    cargarAlcance,
-    validarIdPulpeo,
-    validarEdicionPulpeo,
-    pulpeosController.updatePulpeo
-);
+// ---- Editar (solo número y observaciones) ----
+router.put("/:id", ...pulpear, validarIdPulpeo, validarEdicionPulpeo, pulpeosController.updatePulpeo);
 
 // ---- Cancelar (baja lógica) ----
-// Para una lectura errónea. La fila se conserva: borrarla dejaría un hueco
-// inexplicable en la secuencia de mediciones del bloque.
-router.delete("/:id", verifyToken, verifyCoordinador, cargarAlcance, validarIdPulpeo, pulpeosController.cancelarPulpeo);
-
-router.patch("/:id/reactivar", verifyToken, verifyCoordinador, cargarAlcance, validarIdPulpeo, pulpeosController.reactivarPulpeo);
+router.delete("/:id", ...cancelar, validarIdPulpeo, pulpeosController.cancelarPulpeo);
+router.patch("/:id/reactivar", ...cancelar, validarIdPulpeo, pulpeosController.reactivarPulpeo);
 
 export default router;

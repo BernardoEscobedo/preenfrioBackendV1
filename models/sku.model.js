@@ -26,23 +26,19 @@ import { db } from "../database/connection.database.js";
 //   una producción dijera PRIMERA mientras su SKU dice otra cosa, y ningún
 //   trigger podría detectarlo.
 //
-// CAJAS POR TARIMA
-//   48 cajas = 1 tarima, salvo la familia CPL0813 donde son 42. No se
-//   guarda como columna: se calcula aquí para que el dashboard, el frontend
-//   y la importación del Excel usen el mismo criterio. Si mañana cambia la
-//   regla, se cambia en un solo lugar.
+// CAJAS POR TARIMA  (v3 · ahora es COLUMNA de sku_pt)
+//   Antes se calculaba aquí (42 para CPL0813, 48 el resto) y Japón quedaba
+//   en 48. Ahora cada SKU guarda su tope en sku_pt.cajas_por_tarima:
+//     48  regla general
+//     42  Plantain
+//     54  Japón (22XU)
+//      0  granel: no se estiba en tarima, no tiene tope por SKU
+//   La BD lo respalda: trg_tope_cajas_tarima rechaza una tarima de bloque
+//   que pase el tope.
 // ============================================================================
-
-const CAJAS_TARIMA_DEFAULT = 48;
-const CAJAS_TARIMA_CPL0813 = 42;
-
 const SELECT_SKU = `
     SELECT
         s.*,
-        CASE WHEN UPPER(s.codigo_sku) LIKE 'CPL0813%'
-             THEN ${CAJAS_TARIMA_CPL0813}
-             ELSE ${CAJAS_TARIMA_DEFAULT}
-        END AS cajas_por_tarima,
         -- Cuántas producciones lo usan: la pantalla marca con esto los SKU
         -- que solo admiten baja lógica, antes de que el usuario lo intente.
         (SELECT COUNT(*) FROM produccion pr
@@ -100,27 +96,30 @@ const existeSku = async (codigo_sku, calidad, id_excluir = null) => {
     return result.rows[0];
 };
 
-const createSku = async ({ codigo_sku, calidad, turno, estado }) => {
+// Si el formulario no manda cajas_por_tarima, entra con la regla general (48).
+const createSku = async ({ codigo_sku, calidad, turno, estado, cajas_por_tarima }) => {
     const result = await db.query(
         `
-        INSERT INTO sku_pt (codigo_sku, calidad, turno, estado)
-        VALUES ($1, $2, $3, $4)
+        INSERT INTO sku_pt (codigo_sku, calidad, turno, estado, cajas_por_tarima)
+        VALUES ($1, $2, $3, $4, COALESCE($5::INT, ${CAJAS_TARIMA_DEFAULT}))
         RETURNING *
         `,
-        [codigo_sku, calidad, turno, estado]
+        [codigo_sku, calidad, turno, estado, cajas_por_tarima ?? null]
     );
     return result.rows[0];
 };
 
-const updateSku = async (id_sku, { codigo_sku, calidad, turno, estado }) => {
+// Si no viene cajas_por_tarima, se conserva el valor actual.
+const updateSku = async (id_sku, { codigo_sku, calidad, turno, estado, cajas_por_tarima }) => {
     const result = await db.query(
         `
         UPDATE sku_pt
-        SET codigo_sku = $1, calidad = $2, turno = $3, estado = $4
+        SET codigo_sku = $1, calidad = $2, turno = $3, estado = $4,
+            cajas_por_tarima = COALESCE($6::INT, cajas_por_tarima)
         WHERE id_sku = $5
         RETURNING *
         `,
-        [codigo_sku, calidad, turno, estado, id_sku]
+        [codigo_sku, calidad, turno, estado, id_sku, cajas_por_tarima ?? null]
     );
     return result.rows[0];
 };

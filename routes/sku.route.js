@@ -3,75 +3,56 @@ import { skuController } from "../controllers/sku.controller.js";
 import skuModel from "../models/sku.model.js";
 import { validarSku, validarIdSku } from "../middlewares/sku.middleware.js";
 import { conservarCampos } from "../middlewares/conservar.middleware.js";
-import {
-    verifyToken,
-    verifyAdmin,
-    verifyCoordinador,
-    verifyOperativo
-} from "../middlewares/jwt.middleware.js";
+import { verifyToken, verifyAdmin, requierePermiso } from "../middlewares/jwt.middleware.js";
 
 const router = Router();
 
 // ============================================================================
-// SKU DE PRODUCTO TERMINADO
-// ver = operativo+ · crear/editar/baja = coordinador+ · eliminar = admin
+// SKU DE PRODUCTO TERMINADO  ·  v3 permisos por usuario
+//   ver       cat_sku.ver  ó  módulos que lo usan en dropdowns
+//   editar    cat_sku.editar
+//   baja      cat_sku.baja      DELETE /:id           (lógica, estado = 0)
+//   eliminar  admin             DELETE /:id/eliminar  (física, excepcional)
 // ============================================================================
-// v2.2 · SE SEPARAN LAS DOS BAJAS
-//   DELETE /:id           baja LÓGICA (estado = 0)  → coordinador+
-//   DELETE /:id/eliminar  borrado FÍSICO            → admin
+// "cajas_por_tarima" ya es COLUMNA de sku_pt (48 general · 42 Plantain ·
+// 54 Japón · 0 granel). La usa el armado de bloques como tope por tarima.
+// "total_producciones": dice si el SKU admite borrado físico.
 //
-//   Antes solo existía el borrado físico y quedaba bloqueado en cuanto
-//   alguna producción usara el SKU, que en la práctica es siempre. Ahora
-//   descontinuar un empaque es una operación normal de coordinación, y el
-//   borrado real queda para corregir altas mal capturadas que nunca se
-//   usaron. Dos rutas distintas para que una acción irreversible no
-//   comparta botón con una reversible.
-//
-// CAMPOS CALCULADOS EN LA RESPUESTA
-//   "cajas_por_tarima": 42 en la familia CPL0813, 48 en el resto. Se calcula
-//   en el modelo para que el dashboard, el frontend y la importación del
-//   Excel usen el mismo criterio sin replicar la regla.
-//
-//   "total_producciones": la pantalla lo usa para saber si un SKU admite
-//   borrado físico o solo baja lógica.
-//
-// FILTROS DEL LISTADO
-//   ?estado=1         solo activos (para dropdowns)
-//   ?turno=1          1 o 2
-//   ?calidad=PRIMERA  coincidencia parcial
-//   ?buscar=texto     código o calidad
+// FILTROS   ?estado=1   ?turno=1   ?calidad=PRIMERA   ?buscar=texto
 // ============================================================================
+
+const ver = [
+    verifyToken,
+    requierePermiso("cat_sku.ver", "produccion.ver", "produccion.importar", "recepciones.ver", "despachos.ver", "pulpeos.ver")
+];
+const editar = [verifyToken, requierePermiso("cat_sku.editar")];
+const baja = [verifyToken, requierePermiso("cat_sku.baja")];
 
 // ---- Consultas ----
-router.get("/", verifyToken, verifyOperativo, skuController.getSkus);
-
-router.get("/:id", verifyToken, verifyOperativo, validarIdSku, skuController.getSkuById);
+router.get("/", ...ver, skuController.getSkus);
+router.get("/:id", ...ver, validarIdSku, skuController.getSkuById);
 
 // ---- Alta y edición ----
-// El duplicado se mide por código + calidad: el mismo empaque en PRIMERA y
-// en SEGUNDA son dos SKU válidos con turnos distintos.
-router.post("/", verifyToken, verifyCoordinador, validarSku, skuController.createSku);
+// Duplicado: código + calidad.
+router.post("/", ...editar, validarSku, skuController.createSku);
 
-// conservarCampos va ANTES del validador. Sin él, editar un SKU de turno 2
-// sin mandar 'turno' lo regresaba a turno 1, y cambiaba el último dígito de
-// todos los lotes que se generaran después.
+// conservarCampos: si el formulario no manda 'turno', 'estado' o
+// 'cajas_por_tarima', se conservan los actuales. Sin él, un SKU de turno 2
+// regresaba a turno 1 y cambiaba el último dígito de los lotes siguientes.
 router.put(
     "/:id",
-    verifyToken,
-    verifyCoordinador,
+    ...editar,
     validarIdSku,
-    conservarCampos(skuModel.getSkuById, ["turno", "estado"]),
+    conservarCampos(skuModel.getSkuById, ["turno", "estado", "cajas_por_tarima"]),
     validarSku,
     skuController.updateSku
 );
 
 // ---- Baja lógica (vía normal) ----
-router.delete("/:id", verifyToken, verifyCoordinador, validarIdSku, skuController.bajaSku);
+router.delete("/:id", ...baja, validarIdSku, skuController.bajaSku);
+router.patch("/:id/reactivar", ...baja, validarIdSku, skuController.reactivarSku);
 
-router.patch("/:id/reactivar", verifyToken, verifyCoordinador, validarIdSku, skuController.reactivarSku);
-
-// ---- Borrado físico (excepcional) ----
-// Solo admin. El controller lo rechaza si hay producciones ligadas.
+// ---- Borrado físico (solo admin) ----  rechazado si hay producciones
 router.delete("/:id/eliminar", verifyToken, verifyAdmin, validarIdSku, skuController.deleteSku);
 
 export default router;

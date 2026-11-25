@@ -11,34 +11,20 @@ import {
     cargarAlcance,
     validarCamaraEnAlcance
 } from "../middlewares/alcance.middleware.js";
-import {
-    verifyToken,
-    verifyCoordinador,
-    verifySupervisor,
-    verifyOperativo
-} from "../middlewares/jwt.middleware.js";
+import { verifyToken, requierePermiso } from "../middlewares/jwt.middleware.js";
 
 const router = Router();
 
 // ============================================================================
-// PRODUCCIÓN
-// ver = operativo+ · reasignar cámara = supervisor+ · crear/editar/cancelar = coordinador+
+// PRODUCCIÓN  ·  v3 permisos por usuario
+//   produccion.ver             consultas
+//   produccion.editar          crear, editar, cancelar y reactivar líneas
+//   produccion.asignar_camara  reasignar cámara
 // ============================================================================
-// PRIMER MÓDULO CON cargarAlcance: id_camara define dónde se va a enfriar
-// esa fruta.
-//
-// EL ALCANCE VA EN DOS CAPAS, Y LAS DOS HACEN FALTA
-//   cargarAlcance                  → arma req.camaras; el modelo filtra la
-//                                    LECTURA en el SQL
+// El permiso dice QUÉ puede hacer; cargarAlcance dice EN QUÉ CÁMARAS.
+//   cargarAlcance                  → filtra la LECTURA en el SQL
 //   validarCamaraEnAlcance("body") → revisa el id_camara del body antes de
-//                                    escribir
-//
-//   Cuando id_camara llega NULL (CEDA directo), validarCamaraEnAlcance deja
-//   pasar: no hay cámara que validar.
-//
-// REASIGNAR CÁMARA ES SUPERVISOR: es la decisión de piso más frecuente
-// cuando un preenfrío se satura. Crear y editar se queda en coordinador:
-// ahí se define el código de lote, el cliente y las cantidades.
+//                                    escribir (NULL = CEDA directo, pasa)
 //
 // FILTROS DEL LISTADO
 //   ?semana=38   ?estado=1   ?id_camara=1   ?id_finca=3   ?id_cc=5
@@ -46,9 +32,8 @@ const router = Router();
 //   ?buscar=texto   código de lote, finca, cliente o acrónimo
 // ============================================================================
 
-// Campos opcionales: en el PUT, si el formulario no los manda, se conservan
-// los actuales. Sin esto, id_camara pasaba a NULL (CEDA directo) y
-// fecha_entrega se perdía.
+// En el PUT, si el formulario no los manda, se conservan los actuales. Sin
+// esto, id_camara pasaba a NULL (CEDA directo) y fecha_entrega se perdía.
 const CAMPOS_OPCIONALES = [
     "transito",
     "fecha_entrega",
@@ -58,33 +43,24 @@ const CAMPOS_OPCIONALES = [
     "estiba_pallets"
 ];
 
-// ---- Consultas ----
-// El resumen va ANTES de "/:id" para que "resumen" no se tome como id.
-router.get("/resumen", verifyToken, verifyOperativo, cargarAlcance, produccionController.getResumenSemana);
+const ver = [verifyToken, requierePermiso("produccion.ver"), cargarAlcance];
+const editar = [verifyToken, requierePermiso("produccion.editar"), cargarAlcance];
+const asignar = [verifyToken, requierePermiso("produccion.asignar_camara"), cargarAlcance];
 
-router.get("/", verifyToken, verifyOperativo, cargarAlcance, produccionController.getProduccion);
-
-router.get("/:id", verifyToken, verifyOperativo, cargarAlcance, validarIdProduccion, produccionController.getProduccionById);
+// ---- Consultas ----  ("/resumen" va ANTES de "/:id")
+router.get("/resumen", ...ver, produccionController.getResumenSemana);
+router.get("/", ...ver, produccionController.getProduccion);
+router.get("/:id", ...ver, validarIdProduccion, produccionController.getProduccionById);
 
 // ---- Alta y edición ----
 // El controller valida además que el productor sea el dueño de la finca.
-router.post(
-    "/",
-    verifyToken,
-    verifyCoordinador,
-    cargarAlcance,
-    validarProduccion,
-    validarCamaraEnAlcance("body"),
-    produccionController.createProduccion
-);
+router.post("/", ...editar, validarProduccion, validarCamaraEnAlcance("body"), produccionController.createProduccion);
 
 // conservarCampos va ANTES del validador y de validarCamaraEnAlcance: así
 // ambos trabajan sobre los valores finales que se van a guardar.
 router.put(
     "/:id",
-    verifyToken,
-    verifyCoordinador,
-    cargarAlcance,
+    ...editar,
     validarIdProduccion,
     conservarCampos(produccionModel.getProduccionById, CAMPOS_OPCIONALES),
     validarProduccion,
@@ -96,19 +72,15 @@ router.put(
 // El controller la bloquea si la producción ya recibió fruta.
 router.patch(
     "/:id/camara",
-    verifyToken,
-    verifySupervisor,
-    cargarAlcance,
+    ...asignar,
     validarIdProduccion,
     validarReasignacion,
     validarCamaraEnAlcance("body"),
     produccionController.reasignarCamara
 );
 
-// ---- Cancelación ----
-// estado = 0. No borra la fila.
-router.delete("/:id", verifyToken, verifyCoordinador, cargarAlcance, validarIdProduccion, produccionController.cancelarProduccion);
-
-router.patch("/:id/reactivar", verifyToken, verifyCoordinador, cargarAlcance, validarIdProduccion, produccionController.reactivarProduccion);
+// ---- Cancelación (estado = 0, no borra la fila) ----
+router.delete("/:id", ...editar, validarIdProduccion, produccionController.cancelarProduccion);
+router.patch("/:id/reactivar", ...editar, validarIdProduccion, produccionController.reactivarProduccion);
 
 export default router;

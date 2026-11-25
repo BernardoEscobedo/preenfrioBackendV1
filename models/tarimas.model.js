@@ -82,6 +82,7 @@ const getTarimas = async ({ id_camara = null } = {}, camaras = null) => {
                        'fecha_empaque', pr.fecha_empaque,
                        'codigo_sku', s.codigo_sku,
                        'calidad_sku', s.calidad,
+                       'cajas_por_tarima', s.cajas_por_tarima,
                        'codigo_finca', f.codigo_finca,
                        'nombre_finca', f.nombre,
                        'codigo_productor', po.codigo_productor,
@@ -146,6 +147,9 @@ const getLotesCamara = async (id_camara) => {
         SELECT v.id_produccion, v.codigo_lote, v.codigo_sku, v.calidad_sku,
                v.codigo_finca, v.nombre_finca, v.codigo_productor, v.acronimo_cc,
                v.fecha_empaque,
+               (SELECT s.cajas_por_tarima FROM produccion pr
+                  JOIN sku_pt s ON s.id_sku = pr.id_sku
+                 WHERE pr.id_produccion = v.id_produccion) AS cajas_por_tarima,
                SUM(v.tarimas_disponibles)::INT AS tarimas_disponibles,
                SUM(v.cajas_disponibles)::INT   AS cajas_disponibles,
                COALESCE((
@@ -174,6 +178,17 @@ const lotesEnCamara = async (ejecutor, id_camara, ids) =>
          WHERE id_camara = $1 AND id_produccion = ANY($2::INT[])`,
         [id_camara, ids]
     )).rows.map((r) => Number(r.id_produccion));
+
+// Tope de cajas por tarima de cada lote (sale del SKU). 0 = granel, sin tope.
+const topesLotes = async (ejecutor, ids) =>
+    (await ejecutor.query(
+        `SELECT pr.id_produccion, pr.codigo_lote, s.codigo_sku, s.calidad,
+                COALESCE(s.cajas_por_tarima, 0) AS cajas_por_tarima
+         FROM produccion pr
+         LEFT JOIN sku_pt s ON s.id_sku = pr.id_sku
+         WHERE pr.id_produccion = ANY($1::INT[])`,
+        [ids]
+    )).rows;
 
 // ----------------------------------------------------------------------------
 // Armar
@@ -326,6 +341,7 @@ const tarimasModel = {
     getLotesDeTarima,
     getLotesCamara,
     lotesEnCamara,
+    topesLotes,
     ahoraLocal,
     siguienteCodigo,
     existeCodigo,

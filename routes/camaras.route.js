@@ -2,50 +2,54 @@ import { Router } from "express";
 import { camarasController } from "../controllers/camaras.controller.js";
 import { validarCamara, validarIdCamara } from "../middlewares/camaras.middleware.js";
 import { cargarAlcance } from "../middlewares/alcance.middleware.js";
-import {
-    verifyToken,
-    verifyCoordinador,
-    verifyOperativo
-} from "../middlewares/jwt.middleware.js";
+import { verifyToken, requierePermiso } from "../middlewares/jwt.middleware.js";
 
 const router = Router();
 
 // ============================================================================
-// CÁMARAS  ·  ver = operativo+ · crear/editar = coordinador+
+// CÁMARAS  ·  v3 permisos por usuario
+//   ver     cat_camaras.ver  ó  cualquier módulo operativo que la use
+//   editar  cat_camaras.editar
+//   baja    cat_camaras.baja  (vive en /bajas/camaras)
 // ============================================================================
-// VER queda en operativo porque este catálogo alimenta los DROPDOWNS de
-// todo el sistema: sin él, un operativo no podría elegir la cámara destino
-// al mover inventario. El alcance garantiza que solo vea las suyas.
+// Este catálogo alimenta los DROPDOWNS de todo el sistema: sin él, quien
+// mueve inventario o recibe no podría elegir la cámara. Por eso la lectura
+// también la abre cualquier permiso operativo. El alcance garantiza que
+// solo vea las suyas.
 //
-// CREAR y EDITAR suben a coordinador: la capacidad que se define aquí es el
-// tope que respetan los triggers de recepción y cola. Capturarla mal
-// descuadra la operación de toda la planta, no es decisión de piso.
-//
-// v3.0 · YA NO HAY BORRADO
-//   La ruta DELETE /eliminarcamara/:id_camara se retiró. La baja es lógica
-//   y vive en el módulo de bajas (solo admin), que exige motivo, verifica
-//   que la cámara esté vacía y deja registro en el historial:
-//
-//       PATCH /api/preenfrio/bajas/camaras/:id
-//       PATCH /api/preenfrio/bajas/camaras/:id/reactivar
+// La capacidad que se define aquí es el tope de los triggers de recepción y
+// cola: capturarla mal descuadra toda la planta.
 // ============================================================================
+
+const VER_CAMARAS = [
+    "cat_camaras.ver",
+    "inicio.ver",
+    "produccion.ver",
+    "recepciones.ver",
+    "pulpeos.ver",
+    "cola.ver",
+    "movimientos.ver",
+    "despachos.ver",
+    "mantenimientos.ver"
+];
+
+const ver = [verifyToken, requierePermiso(...VER_CAMARAS), cargarAlcance];
+const editar = [verifyToken, requierePermiso("cat_camaras.editar")];
 
 // ---- Consultas (filtradas por alcance) ----
 // Incluye las dadas de baja al final: es también la pantalla del catálogo.
-router.get("/camaras", verifyToken, verifyOperativo, cargarAlcance, camarasController.getCamaras);
+router.get("/camaras", ...ver, camarasController.getCamaras);
 
-// Por tipo: 1=preenfrío · 2=conservación. Solo operativas: alimenta
-// dropdowns como el destino al mover a conserva.
-router.get("/tipo/:tipo", verifyToken, verifyOperativo, cargarAlcance, camarasController.getCamarasByTipo);
+// Por tipo: 1=preenfrío · 2=conservación. Solo operativas.
+router.get("/tipo/:tipo", ...ver, camarasController.getCamarasByTipo);
 
 // El controller valida el alcance sobre el resultado
-router.get("/camara/:id_camara", verifyToken, verifyOperativo, cargarAlcance, validarIdCamara, camarasController.getCamaraById);
+router.get("/camara/:id_camara", ...ver, validarIdCamara, camarasController.getCamaraById);
 
 // ---- Alta y edición ----
-router.post("/registrarcamara", verifyToken, verifyCoordinador, validarCamara, camarasController.createCamara);
+router.post("/registrarcamara", ...editar, validarCamara, camarasController.createCamara);
 
-// El controller impide bajar la capacidad por debajo de lo que la cámara
-// ya tiene dentro
-router.put("/actualizarcamara/:id_camara", verifyToken, verifyCoordinador, validarIdCamara, validarCamara, camarasController.updateCamara);
+// El controller impide bajar la capacidad por debajo de lo que ya tiene dentro
+router.put("/actualizarcamara/:id_camara", ...editar, validarIdCamara, validarCamara, camarasController.updateCamara);
 
 export default router;

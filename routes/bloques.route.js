@@ -7,108 +7,51 @@ import {
     validarIdDetalleBloque
 } from "../middlewares/bloques.middleware.js";
 import { cargarAlcance } from "../middlewares/alcance.middleware.js";
-import {
-    verifyToken,
-    verifyAdmin,
-    verifySupervisor,
-    verifyOperativo
-} from "../middlewares/jwt.middleware.js";
+import { verifyToken, verifyAdmin, requierePermiso } from "../middlewares/jwt.middleware.js";
 
 const router = Router();
 
 // ============================================================================
-// BLOQUES FÍSICOS
-// ver/armar = operativo+ · editar/desarmar = supervisor+ · eliminar = admin
+// BLOQUES FÍSICOS  ·  v3 permisos por usuario
+//   pulpeos.ver           consultas
+//   pulpeos.armar_bloque  armar, editar, componer, desarmar y rearmar
+//   admin                 borrado físico
 // ============================================================================
-// Un bloque es el montón de tarimas que el montacarguista arma junto dentro
-// de la cámara, y que se pulpea como unidad.
+// Un bloque es el montón de tarimas que se pulpea como unidad.
 //
-// POR QUÉ ARMAR ES OPERATIVO
-//   Es trabajo de piso puro: el montacarguista apila y registra. Igual que
-//   el picking de despachos, si exigiera un rol superior se anotaría en
-//   papel y se capturaría después.
+// ⚠️ LOS TOTALES LOS DERIVA UN TRIGGER (trg_recalcular_totales_bloque):
+//   el backend nunca escribe cantidad_tarimas ni cantidad_cajas.
 //
-// POR QUÉ EDITAR Y DESARMAR SUBE A SUPERVISOR
-//   Desarmar un bloque con pulpeos rompe la unidad sobre la que se midió la
-//   temperatura, y cambiar el código deja las etiquetas físicas sin
-//   coincidir. No es una decisión de ejecución.
-//
-// ⚠️ LOS TOTALES LOS DERIVA UN TRIGGER
-//   Cada operación sobre las líneas dispara trg_recalcular_totales_bloque,
-//   que recalcula cantidad_tarimas y cantidad_cajas desde el detalle. El
-//   backend nunca los escribe.
-//
-// EL ALCANCE SE RESUELVE POR EL CONTENIDO
-//   bloques_fruta no tiene id_camara: el bloque se define por la fruta que
-//   agrupa. Un bloque armado pertenece a las cámaras de sus procesos; uno
-//   vacío lo puede continuar cualquiera. Mismo criterio que despachos.
-//
-//   Al agregar una línea, la cámara sale de la producción — no del body —
-//   así que la valida el controller, no validarCamaraEnAlcance.
+// EL ALCANCE SE RESUELVE POR EL CONTENIDO: bloques_fruta no tiene
+// id_camara. Al agregar una línea la cámara sale de la producción, así que
+// la valida el controller.
 // ============================================================================
 
-// ---- Consultas ----
-//   ?estado=1   1 armado · 0 desarmado
-//   ?fecha_desde=...   ?fecha_hasta=...   ?buscar=B001
-router.get("/", verifyToken, verifyOperativo, cargarAlcance, bloquesController.getBloques);
+const ver = [verifyToken, requierePermiso("pulpeos.ver"), cargarAlcance];
+const armar = [verifyToken, requierePermiso("pulpeos.armar_bloque"), cargarAlcance];
 
-// Devuelve el bloque con su composición y la bandera mezcla_procesos, que
-// avisa si el pulpeo necesita desglose por lote.
-router.get("/:id", verifyToken, verifyOperativo, cargarAlcance, validarIdBloque, bloquesController.getBloqueById);
+// ---- Consultas ----   ?estado=1   ?fecha_desde=   ?fecha_hasta=   ?buscar=B001
+router.get("/", ...ver, bloquesController.getBloques);
+// Con su composición y la bandera mezcla_procesos
+router.get("/:id", ...ver, validarIdBloque, bloquesController.getBloqueById);
 
 // ---- Encabezado ----
-router.post("/", verifyToken, verifyOperativo, cargarAlcance, validarBloque, bloquesController.createBloque);
-
-router.put("/:id", verifyToken, verifySupervisor, cargarAlcance, validarIdBloque, validarBloque, bloquesController.updateBloque);
+router.post("/", ...armar, validarBloque, bloquesController.createBloque);
+router.put("/:id", ...armar, validarIdBloque, validarBloque, bloquesController.updateBloque);
 
 // ---- Composición ----
-// El controller bloquea cualquier cambio si el bloque ya salió en un
-// despacho: su composición es parte de un documento de salida.
-//
-// La tabla tiene UNIQUE(id_bloque, id_produccion), así que un lote aparece
-// una sola vez por bloque. Si llegan más tarimas del mismo, se edita la
-// línea existente.
-router.post(
-    "/:id/lineas",
-    verifyToken,
-    verifyOperativo,
-    cargarAlcance,
-    validarIdBloque,
-    validarLineaBloque,
-    bloquesController.agregarLinea
-);
+// Bloqueada si el bloque ya salió en un despacho. UNIQUE(id_bloque,
+// id_produccion): si llegan más tarimas del mismo lote, se edita la línea.
+router.post("/:id/lineas", ...armar, validarIdBloque, validarLineaBloque, bloquesController.agregarLinea);
+router.put("/:id/lineas/:id_detalle", ...armar, validarIdBloque, validarIdDetalleBloque, validarLineaBloque, bloquesController.actualizarLinea);
+router.delete("/:id/lineas/:id_detalle", ...armar, validarIdBloque, validarIdDetalleBloque, bloquesController.quitarLinea);
 
-router.put(
-    "/:id/lineas/:id_detalle",
-    verifyToken,
-    verifyOperativo,
-    cargarAlcance,
-    validarIdBloque,
-    validarIdDetalleBloque,
-    validarLineaBloque,
-    bloquesController.actualizarLinea
-);
+// ---- Desarmar (baja lógica) ----  los pulpeos se conservan
+router.delete("/:id", ...armar, validarIdBloque, bloquesController.desarmarBloque);
+router.patch("/:id/rearmar", ...armar, validarIdBloque, bloquesController.rearmarBloque);
 
-router.delete(
-    "/:id/lineas/:id_detalle",
-    verifyToken,
-    verifyOperativo,
-    cargarAlcance,
-    validarIdBloque,
-    validarIdDetalleBloque,
-    bloquesController.quitarLinea
-);
-
-// ---- Desarmar (baja lógica) ----
-// El montón se deshizo. Los pulpeos se conservan: son evidencia de la
-// cadena de frío y tienen que seguir resolviendo a qué bloque pertenecían.
-router.delete("/:id", verifyToken, verifySupervisor, cargarAlcance, validarIdBloque, bloquesController.desarmarBloque);
-
-router.patch("/:id/rearmar", verifyToken, verifySupervisor, cargarAlcance, validarIdBloque, bloquesController.rearmarBloque);
-
-// ---- Borrado físico ----
-// Solo admin, y solo para un alta mal capturada que nunca se usó: el
-// controller lo rechaza si hay pulpeos o líneas de despacho.
+// ---- Borrado físico (solo admin) ----
+// El controller lo rechaza si hay pulpeos o líneas de despacho.
 router.delete("/:id/eliminar", verifyToken, verifyAdmin, cargarAlcance, validarIdBloque, bloquesController.deleteBloque);
 
 export default router;
