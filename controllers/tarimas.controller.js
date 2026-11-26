@@ -84,6 +84,7 @@ const getBloques = async (req, res) => {
         if (idCamara && sinAlcance(req, idCamara)) {
             return res.status(403).json({ error: "No tienes acceso a esa cámara" });
         }
+
         const tarimas = await m.getTarimas({ id_camara: idCamara }, req.camaras);
 
         const bloques = new Map();
@@ -184,6 +185,32 @@ const validarTopes = async (client, tarimas) => {
 };
 
 // ----------------------------------------------------------------------------
+// Cajas sin bloque por lote (v3)
+// ----------------------------------------------------------------------------
+// Suma las cajas de cada lote en TODAS las posiciones que llegan y las
+// compara contra lo que tiene sin bloque (cajas_disponibles − cajas_en_bloques,
+// el mismo número que muestra la pantalla). Evita meter 144 cajas de un lote
+// que solo tiene 96, aunque cada tarima por separado sea válida.
+const validarDisponible = async (id_camara, tarimas) => {
+    const pedidas = new Map();
+    for (const t of tarimas) {
+        for (const l of t.lotes) {
+            const id = Number(l.id_produccion);
+            pedidas.set(id, (pedidas.get(id) ?? 0) + Number(l.cantidad_cajas));
+        }
+    }
+    const lotes = new Map((await m.getLotesCamara(id_camara)).map((l) => [Number(l.id_produccion), l]));
+    for (const [id, total] of pedidas) {
+        const l = lotes.get(id);
+        if (!l) continue; // validarLotes ya avisa si no está en la cámara
+        const libre = Math.max(Number(l.cajas_disponibles) - Number(l.cajas_en_bloques), 0);
+        if (total > libre) {
+            falla(`El lote ${l.codigo_lote} (${String(l.codigo_sku).trim()}) tiene ${libre} cj sin bloque y se capturaron ${total}. Actualiza la lista.`);
+        }
+    }
+};
+
+// ----------------------------------------------------------------------------
 // POST /api/preenfrio/tarimas/bloques
 // ----------------------------------------------------------------------------
 const armarBloque = async (req, res) => {
@@ -203,6 +230,7 @@ const armarBloque = async (req, res) => {
         }
         await validarLotes(client, id_camara, tarimas);
         await validarTopes(client, tarimas);
+        await validarDisponible(id_camara, tarimas);
 
         let codigo = codigo_bloque;
         if (codigo && (await m.existeCodigo(client, codigo))) falla(`El código ${codigo} ya existe`);
@@ -215,6 +243,7 @@ const armarBloque = async (req, res) => {
             posiciones,
             fecha_hora_armado: ahora
         });
+
         for (const t of tarimas) {
             await m.crearTarima(client, {
                 id_bloque: bloque.id_bloque,
@@ -246,6 +275,7 @@ const agregarTarimas = async (req, res) => {
     const client = await db.connect();
     try {
         await client.query("BEGIN");
+
         const bloque = await m.getBloque(client, req.params.id, true);
         if (!bloque) falla("Bloque no encontrado", 404);
         if (Number(bloque.estado) !== 1) falla(`El bloque ${bloque.codigo_bloque} está desarmado`);
@@ -258,6 +288,7 @@ const agregarTarimas = async (req, res) => {
         }
         await validarLotes(client, bloque.id_camara, tarimas);
         await validarTopes(client, tarimas);
+        await validarDisponible(bloque.id_camara, tarimas);
 
         const ahora = await m.ahoraLocal(client);
         for (const t of tarimas) {
@@ -270,6 +301,7 @@ const agregarTarimas = async (req, res) => {
                 lotes: t.lotes
             });
         }
+
         await client.query("COMMIT");
         res.status(201).json({ mensaje: `${tarimas.length} tarima(s) agregadas al bloque ${bloque.codigo_bloque}` });
     } catch (error) {
@@ -289,6 +321,7 @@ const retirarTarima = async (req, res) => {
         if (!t) falla("Tarima no encontrada", 404);
         if (Number(t.estado) !== 1) falla("La tarima ya estaba retirada");
         if (sinAlcance(req, t.id_camara)) falla("No tienes acceso a esa tarima", 403);
+
         await m.retirarTarima(client, t.id_tarima);
         await client.query("COMMIT");
         res.status(200).json({ mensaje: `Tarima ${t.posicion} retirada del bloque ${t.codigo_bloque}. Sus pulpeos se conservan.` });
@@ -414,6 +447,7 @@ const confirmarPulpeo = async (req, res) => {
 
         const lotes = await m.getLotesDeTarima(client, t.id_tarima);
         const numero = await m.siguienteNumero(client, t.id_tarima);
+
         const pulpeo = await m.crearPulpeo(client, {
             id_bloque: t.id_bloque,
             id_tarima: t.id_tarima,
@@ -440,7 +474,6 @@ const confirmarPulpeo = async (req, res) => {
 
         // El trigger diferido revisa aquí que el pulpeo tenga su foto
         await client.query("COMMIT");
-
         res.status(201).json({
             mensaje: `Pulpeo ${numero} de la tarima ${t.posicion} (${t.codigo_bloque}): ${datos.temperatura} °C, con evidencia.`,
             id_pulpeo: pulpeo.id_pulpeo
