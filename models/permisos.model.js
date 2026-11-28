@@ -78,6 +78,12 @@ const getAcceso = async (id_usuario) =>
         )
     ).rows[0];
 
+// Nombres de zonas (para el selector de zona de trabajo)
+const getZonasDetalle = async (ids) =>
+    (
+        await db.query(`SELECT id_zona, nombre FROM zonas WHERE estado = 1 AND id_zona = ANY($1::INT[]) ORDER BY id_zona`, [ids])
+    ).rows.map((r) => ({ id_zona: Number(r.id_zona), nombre: r.nombre }));
+
 // ----------------------------------------------------------------------------
 // Validaciones contra catálogo (dentro de la transacción)
 // ----------------------------------------------------------------------------
@@ -155,6 +161,7 @@ export default {
     getCatalogo,
     getUsuario,
     getAcceso,
+    getZonasDetalle,
     getPermisosValidos,
     getZonasValidas,
     getCamarasValidas,

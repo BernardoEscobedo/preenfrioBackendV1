@@ -3,36 +3,38 @@ import { sumarTemporales } from "../utils/alcanceTemporales.js";
 import { correrConZona } from "../utils/contextoZona.js";
 
 // ============================================================================
-// ALCANCE POR CÁMARA Y POR ZONA (v4: permisos por usuario)
+// ALCANCE POR CÁMARA Y POR ZONA (v5: permisos por usuario + zona de trabajo)
 // ============================================================================
-// Ya no lo decide el rol:
 //   · Administrador: todas las zonas y todas las cámaras.
-//   · Los demás: las ZONAS y CÁMARAS que el admin les asignó (Usuarios ›
-//     Permisos). Sin zonas no ven información operativa; sin cámaras no ven
-//     datos de cámara.
+//   · Los demás: las ZONAS y CÁMARAS que el admin les asignó.
 //
-// Producción sin cámara (para asignarle preenfrío o planear el flete): la
-// ve quien tiene "produccion.asignar_camara" o "produccion.planear_flete".
+// ZONA DE TRABAJO: quien tiene más de una zona elige en el menú en cuál
+// trabaja. El front la manda en cada petición como ?zona_activa=N. Si la zona
+// es suya (o es admin), todo se acota a esa zona: datos y cámaras. Si no es
+// suya o no viene, se ven todas sus zonas.
+//
+// Producción sin cámara la ve quien tiene "produccion.asignar_camara" o
+// "produccion.planear_flete".
 //
 // VALORES DE req.camaras
-//   null    → sin restricción (admin)
+//   null    → sin restricción (admin sin zona elegida)
 //   [1, 2]  → solo esas cámaras (más sus cajas temporales)
 //   []      → no ve nada
 //
 // Requiere verifyToken antes (deja req.esAdmin, req.permisos, req.zonas).
 // ============================================================================
 
-let zonasActivas = null;
+let zonasCache = null;
 let zonasLeidas = 0;
 
-// Cuántas zonas activas hay (cache de 5 minutos)
-const totalZonas = async () => {
-    if (zonasActivas === null || Date.now() - zonasLeidas > 5 * 60 * 1000) {
-        const r = await db.query(`SELECT COUNT(*)::INT AS n FROM zonas WHERE estado = 1`);
-        zonasActivas = Number(r.rows[0]?.n ?? 0);
+// Zonas activas (cache de 5 minutos)
+const zonasActivas = async () => {
+    if (zonasCache === null || Date.now() - zonasLeidas > 5 * 60 * 1000) {
+        const r = await db.query(`SELECT id_zona FROM zonas WHERE estado = 1 ORDER BY id_zona`);
+        zonasCache = r.rows.map((x) => Number(x.id_zona));
         zonasLeidas = Date.now();
     }
-    return zonasActivas;
+    return zonasCache;
 };
 
 const PERMISOS_VEN_SIN_CAMARA = ["produccion.asignar_camara", "produccion.planear_flete"];
@@ -45,46 +47,56 @@ export const cargarAlcance = async (req, res, next) => {
         }
 
         const esAdmin = Boolean(req.esAdmin);
-        const zonas = esAdmin ? null : [...new Set((req.zonas ?? []).map(Number))];
+        const activas = await zonasActivas();
+        let zonas = esAdmin ? null : [...new Set((req.zonas ?? []).map(Number))];
 
-        // Una sola zona para los modelos que aún no manejan varias
+        // ---- Zona de trabajo elegida en el menú ----
+        const elegida = Number(req.query?.zona_activa);
+        const permitidas = zonas ?? activas;
+        const zonaTrabajo = Number.isInteger(elegida) && permitidas.includes(elegida) ? elegida : null;
+        if (zonaTrabajo !== null) zonas = [zonaTrabajo];
+
+        // Una sola zona para lo que todavía la use
         let zona;
         if (zonas === null) zona = null;
         else if (zonas.length === 0) zona = 0;
-        else if (zonas.length >= (await totalZonas())) zona = null;
-        else {
-            zona = zonas[0];
-            if (zonas.length > 1) {
-                console.warn(`[alcance] Usuario ${id_usuario} con varias zonas (${zonas.join(", ")}): los módulos sin migrar solo filtran la zona ${zona}.`);
-            }
-        }
-        if (zonas !== null && zonas.length === 0) {
-            console.warn(`[alcance] Usuario ${id_usuario} sin zonas asignadas: no verá información operativa.`);
-        }
+        else if (zonas.length === 1) zona = zonas[0];
+        else zona = zonas.length >= activas.length ? null : zonas[0];
 
         req.zona = zona;
         req.zonasAlcance = zonas;
+        req.zonaTrabajo = zonaTrabajo;
         const contexto = {
             zona,
             zonas,
             verSinCamara: esAdmin || PERMISOS_VEN_SIN_CAMARA.some((p) => req.permisos?.has(p))
         };
 
-        if (esAdmin) {
+        // ---- Cámaras ----
+        if (esAdmin && zonaTrabajo === null) {
             req.camaras = null;
             req.alcanceTotal = true;
             return correrConZona(contexto, () => next());
         }
 
-        const result = await db.query(`SELECT fn_camaras_usuario($1) AS camaras`, [id_usuario]);
-        req.camaras = result.rows[0]?.camaras ?? [];
-        req.alcanceTotal = false;
-
-        if (req.camaras.length === 0) {
-            console.warn(`[alcance] Usuario ${id_usuario} sin cámaras asignadas: no verá datos de cámara.`);
+        let camaras;
+        if (esAdmin) {
+            const r = await db.query(`SELECT id_camara FROM camaras WHERE estado = 1 AND id_zona = $1`, [zonaTrabajo]);
+            camaras = r.rows.map((x) => Number(x.id_camara));
+        } else {
+            const r = await db.query(`SELECT fn_camaras_usuario($1) AS camaras`, [id_usuario]);
+            camaras = (r.rows[0]?.camaras ?? []).map(Number);
+            if (zonaTrabajo !== null && camaras.length) {
+                const f = await db.query(`SELECT id_camara FROM camaras WHERE id_camara = ANY($1::INT[]) AND id_zona = $2`, [
+                    camaras,
+                    zonaTrabajo
+                ]);
+                camaras = f.rows.map((x) => Number(x.id_camara));
+            }
         }
 
-        req.camaras = await sumarTemporales(req.camaras);
+        req.alcanceTotal = false;
+        req.camaras = await sumarTemporales(camaras);
         correrConZona(contexto, () => next());
     } catch (error) {
         console.error("Error al cargar el alcance del usuario:", error);

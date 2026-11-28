@@ -5,6 +5,8 @@ import m from "../models/permisos.model.js";
 // PERMISOS POR USUARIO · solo admin (salvo /mios)
 // ============================================================================
 //   GET /permisos/mios                 lo que puede el usuario de la sesión
+//                                      (+ nombres de sus zonas para el selector
+//                                      de zona de trabajo)
 //   GET /permisos/catalogo             módulos, zonas, cámaras y usuarios
 //   GET /permisos/usuarios/:id         asignaciones de un usuario
 //   PUT /permisos/usuarios/:id         { es_admin, permisos[], zonas[], camaras[] }
@@ -40,10 +42,12 @@ const getMios = async (req, res) => {
     try {
         const a = await m.getAcceso(req.id_usuario);
         if (!a) return res.status(401).json({ error: "Tu usuario está dado de baja" });
+        const zonas = (a.zonas ?? []).map(Number);
         res.status(200).json({
             es_admin: Boolean(a.es_admin),
             permisos: a.permisos ?? [],
-            zonas: (a.zonas ?? []).map(Number),
+            zonas,
+            zonas_detalle: zonas.length ? await m.getZonasDetalle(zonas) : [],
             camaras: (a.camaras ?? []).map(Number)
         });
     } catch (error) {
