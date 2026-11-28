@@ -1,5 +1,5 @@
 import { db } from "../database/connection.database.js";
-import { zonaActual, veSinCamara } from "../utils/contextoZona.js";
+import { zonasActuales, veSinCamara } from "../utils/contextoZona.js";
 
 // ============================================================================
 // PRODUCCIÓN
@@ -126,7 +126,7 @@ const getProduccion = async (
                OR f.nombre ILIKE '%' || $9 || '%'
                OR cc.cliente ILIKE '%' || $9 || '%'
                OR cc.acronimo ILIKE '%' || $9 || '%')
-          AND ($10::INT IS NULL OR p.id_zona = $10)
+          AND ($10::INT[] IS NULL OR p.id_zona = ANY($10))
         ORDER BY p.fecha_empaque DESC, p.id_produccion DESC
         `,
         [
@@ -139,7 +139,7 @@ const getProduccion = async (
             fecha_hasta,
             camaras,
             buscar,
-            zonaActual(),
+            zonasActuales(),
             veSinCamara()
         ]
     );
@@ -150,8 +150,8 @@ const getProduccion = async (
 // 404 de 403). La de otra ZONA se trata como inexistente.
 const getProduccionById = async (id_produccion) => {
     const result = await db.query(
-        `${SELECT_PRODUCCION} WHERE p.id_produccion = $1 AND ($2::INT IS NULL OR p.id_zona = $2)`,
-        [id_produccion, zonaActual()]
+        `${SELECT_PRODUCCION} WHERE p.id_produccion = $1 AND ($2::INT[] IS NULL OR p.id_zona = ANY($2))`,
+        [id_produccion, zonasActuales()]
     );
     return result.rows[0];
 };
@@ -380,11 +380,11 @@ const getResumenSemana = async (semana, camaras = null) => {
         WHERE ($1::INT IS NULL OR p.semana = $1)
           AND ($2::INT[] IS NULL OR p.id_camara = ANY($2)
                OR (p.id_camara IS NULL AND $4::BOOLEAN))
-          AND ($3::INT IS NULL OR p.id_zona = $3)
+          AND ($3::INT[] IS NULL OR p.id_zona = ANY($3))
         GROUP BY p.semana
         ORDER BY p.semana DESC
         `,
-        [semana, camaras, zonaActual(), veSinCamara()]
+        [semana, camaras, zonasActuales(), veSinCamara()]
     );
     return result.rows;
 };

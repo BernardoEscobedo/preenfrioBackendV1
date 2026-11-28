@@ -1,5 +1,5 @@
 import { db } from "../database/connection.database.js";
-import { zonaActual } from "../utils/contextoZona.js";
+import { zonasActuales } from "../utils/contextoZona.js";
 
 // ============================================================================
 // RUTAS Y TARIFAS
@@ -23,7 +23,7 @@ import { zonaActual } from "../utils/contextoZona.js";
 // Fechas: se regresan como texto 'AAAA-MM-DD' (to_char) para no arrastrar
 // desfases de zona horaria. "Hoy" es el de la zona de operación.
 //
-// ZONA: zonaActual() limita al usuario a su zona (null = ve todas).
+// ZONA: zonasActuales() limita al usuario a su zona (null = ve todas).
 // ============================================================================
 
 export const zonaHoraria = () => process.env.ZONA_HORARIA || "America/Mexico_City";
@@ -60,9 +60,9 @@ const getCatalogos = async () => {
     const [zonas, cedis] = await Promise.all([
         db.query(
             `SELECT id_zona, nombre FROM zonas
-             WHERE estado = 1 AND ($1::INT IS NULL OR id_zona = $1)
+             WHERE estado = 1 AND ($1::INT[] IS NULL OR id_zona = ANY($1))
              ORDER BY id_zona`,
-            [zonaActual()]
+            [zonasActuales()]
         ),
         db.query(
             `SELECT id_cc, cliente, cedis, acronimo FROM cedis_cliente
@@ -70,7 +70,8 @@ const getCatalogos = async () => {
              ORDER BY acronimo, cliente, cedis`
         )
     ]);
-    return { zonas: zonas.rows, cedis: cedis.rows, zona_fija: zonaActual() };
+    const z = zonasActuales();
+    return { zonas: zonas.rows, cedis: cedis.rows, zona_fija: z && z.length === 1 ? z[0] : null };
 };
 
 const existeZona = async (ejecutor, id_zona) =>
@@ -87,7 +88,7 @@ const listar = async ({ id_zona = null, buscar = null }) =>
         conTz(
             `${SELECT_TARIFA}
              WHERE ($1::INT IS NULL OR t.id_zona = $1)
-               AND ($2::INT IS NULL OR t.id_zona = $2)
+               AND ($2::INT[] IS NULL OR t.id_zona = ANY($2))
                AND ($3::TEXT IS NULL
                     OR cc.acronimo ILIKE '%' || $3 || '%'
                     OR cc.cliente  ILIKE '%' || $3 || '%'
@@ -96,13 +97,13 @@ const listar = async ({ id_zona = null, buscar = null }) =>
              ORDER BY t.id_zona, cc.acronimo, t.tipo_unidad, t.vigente_desde DESC`,
             4
         ),
-        [id_zona, zonaActual(), buscar, zonaHoraria()]
+        [id_zona, zonasActuales(), buscar, zonaHoraria()]
     )).rows;
 
 const getById = async (ejecutor, id) =>
     (await ejecutor.query(
-        conTz(`${SELECT_TARIFA} WHERE t.id_tarifa = $1 AND ($2::INT IS NULL OR t.id_zona = $2)`, 3),
-        [id, zonaActual(), zonaHoraria()]
+        conTz(`${SELECT_TARIFA} WHERE t.id_tarifa = $1 AND ($2::INT[] IS NULL OR t.id_zona = ANY($2))`, 3),
+        [id, zonasActuales(), zonaHoraria()]
     )).rows[0];
 
 // Rutas (zona → CEDIS) con producción de los últimos 60 días y SIN ninguna
@@ -119,7 +120,7 @@ const getSinTarifa = async ({ id_zona = null }) =>
              WHERE p.estado <> 0
                AND p.fecha_empaque >= ${HOY} - 60
                AND ($1::INT IS NULL OR p.id_zona = $1)
-               AND ($2::INT IS NULL OR p.id_zona = $2)
+               AND ($2::INT[] IS NULL OR p.id_zona = ANY($2))
                AND NOT EXISTS (
                    SELECT 1 FROM tarifas_rutas t
                    WHERE t.id_zona = p.id_zona AND t.id_cc = p.id_cc
@@ -129,7 +130,7 @@ const getSinTarifa = async ({ id_zona = null }) =>
              ORDER BY p.id_zona, cc.acronimo`,
             3
         ),
-        [id_zona, zonaActual(), zonaHoraria()]
+        [id_zona, zonasActuales(), zonaHoraria()]
     )).rows;
 
 // ----------------------------------------------------------------------------

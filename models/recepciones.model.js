@@ -1,5 +1,5 @@
 import { db } from "../database/connection.database.js";
-import { zonaActual } from "../utils/contextoZona.js";
+import { zonasActuales } from "../utils/contextoZona.js";
 
 // ============================================================================
 // RECEPCIONES
@@ -130,7 +130,7 @@ const getRecepciones = async (
                OR p.codigo_lote ILIKE '%' || $7 || '%'
                OR f.nombre ILIKE '%' || $7 || '%'
                OR cc.cliente ILIKE '%' || $7 || '%')
-          AND ($8::INT IS NULL OR f.zona = $8)
+          AND ($8::INT[] IS NULL OR f.zona = ANY($8))
         ORDER BY r.fecha_recepcion DESC, r.hora_recepcion DESC, r.id_recepcion DESC
         `,
         [
@@ -141,7 +141,7 @@ const getRecepciones = async (
             fecha_hasta,
             camaras,
             buscar,
-            zonaActual()
+            zonasActuales()
         ]
     );
     return result.rows;
@@ -152,8 +152,8 @@ const getRecepciones = async (
 // La de otra zona se trata como inexistente.
 const getRecepcionById = async (id_recepcion) => {
     const result = await db.query(
-        `${SELECT_RECEPCION} WHERE r.id_recepcion = $1 AND ($2::INT IS NULL OR f.zona = $2)`,
-        [id_recepcion, zonaActual()]
+        `${SELECT_RECEPCION} WHERE r.id_recepcion = $1 AND ($2::INT[] IS NULL OR f.zona = ANY($2))`,
+        [id_recepcion, zonasActuales()]
     );
     return result.rows[0];
 };
@@ -219,13 +219,13 @@ const getEsperadas = async (
           AND ($2::INT IS NULL OR v.id_camara = $2)
           AND ($3::INT[] IS NULL OR v.id_camara = ANY($3))
           AND ($4::BOOLEAN IS FALSE OR c.id_cierre IS NULL)
-          AND ($5::INT IS NULL OR EXISTS (
+          AND ($5::INT[] IS NULL OR EXISTS (
               SELECT 1 FROM produccion pz JOIN fincas fz ON fz.id_finca = pz.id_finca
-              WHERE pz.id_produccion = v.id_produccion AND fz.zona = $5
+              WHERE pz.id_produccion = v.id_produccion AND fz.zona = ANY($5)
           ))
         ORDER BY v.fecha_empaque, v.codigo_lote, v.codigo_sku, v.id_produccion
         `,
-        [semana, id_camara, camaras, solo_pendientes, zonaActual()]
+        [semana, id_camara, camaras, solo_pendientes, zonasActuales()]
     );
     return result.rows;
 };
@@ -460,10 +460,10 @@ const getLineasParaRecibir = async (ejecutor, ids) => {
         JOIN fincas f        ON f.id_finca    = p.id_finca
         LEFT JOIN camaras cam ON cam.id_camara = p.id_camara
         WHERE p.id_produccion = ANY($1::INT[])
-          AND ($2::INT IS NULL OR f.zona = $2)
+          AND ($2::INT[] IS NULL OR f.zona = ANY($2))
         FOR UPDATE OF p
         `,
-        [ids, zonaActual()]
+        [ids, zonasActuales()]
     );
     return result.rows;
 };
@@ -576,11 +576,11 @@ const getAlertas = async ({ estado = null } = {}, camaras = null) => {
         WHERE c.alerta_estado <> 0
           AND ($1::INT IS NULL OR c.alerta_estado = $1)
           AND ($2::INT[] IS NULL OR COALESCE(c.id_camara, p.id_camara) = ANY($2))
-          AND ($3::INT IS NULL OR f.zona = $3)
+          AND ($3::INT[] IS NULL OR f.zona = ANY($3))
         ORDER BY c.alerta_estado, c.fecha_hora DESC
         LIMIT 500
         `,
-        [estado, camaras, zonaActual()]
+        [estado, camaras, zonasActuales()]
     );
     return result.rows;
 };
@@ -596,17 +596,17 @@ const getResumenAlertas = async (camaras = null) => {
         JOIN produccion p ON p.id_produccion = c.id_produccion
         JOIN fincas f     ON f.id_finca      = p.id_finca
         WHERE ($1::INT[] IS NULL OR COALESCE(c.id_camara, p.id_camara) = ANY($1))
-          AND ($2::INT IS NULL OR f.zona = $2)
+          AND ($2::INT[] IS NULL OR f.zona = ANY($2))
         `,
-        [camaras, zonaActual()]
+        [camaras, zonasActuales()]
     );
     return result.rows[0];
 };
 
 const getCierreById = async (id_cierre) => {
     const result = await db.query(
-        `${SELECT_ALERTA} WHERE c.id_cierre = $1 AND ($2::INT IS NULL OR f.zona = $2)`,
-        [id_cierre, zonaActual()]
+        `${SELECT_ALERTA} WHERE c.id_cierre = $1 AND ($2::INT[] IS NULL OR f.zona = ANY($2))`,
+        [id_cierre, zonasActuales()]
     );
     return result.rows[0];
 };
@@ -671,10 +671,10 @@ const getOrigenNoPlaneada = async (ejecutor, id_produccion) => {
         JOIN fincas f         ON f.id_finca    = p.id_finca
         LEFT JOIN camaras cam ON cam.id_camara = p.id_camara
         WHERE p.id_produccion = $1
-          AND ($2::INT IS NULL OR f.zona = $2)
+          AND ($2::INT[] IS NULL OR f.zona = ANY($2))
         FOR UPDATE OF p
         `,
-        [id_produccion, zonaActual()]
+        [id_produccion, zonasActuales()]
     );
     return result.rows[0];
 };
@@ -693,10 +693,10 @@ const getCatalogosNoPlaneada = async (id_produccion) => {
             CROSS JOIN sku_pt s
             WHERE p.id_produccion = $1
               AND s.estado = 1
-              AND ($2::INT IS NULL OR f.zona = $2)
+              AND ($2::INT[] IS NULL OR f.zona = ANY($2))
             ORDER BY s.calidad, s.codigo_sku
             `,
-            [id_produccion, zonaActual()]
+            [id_produccion, zonasActuales()]
         ),
         db.query(
             `SELECT id_cc, cliente, cedis, acronimo FROM cedis_cliente

@@ -1,5 +1,5 @@
 import { db } from "../database/connection.database.js";
-import { zonaActual } from "../utils/contextoZona.js";
+import { zonasActuales } from "../utils/contextoZona.js";
 
 // ============================================================================
 // CÁMARAS
@@ -39,10 +39,10 @@ const getCamaras = async (camaras = null) => {
         `
         ${SELECT_CAMARA}
         WHERE ($1::INT[] IS NULL OR c.id_camara = ANY($1))
-          AND ($2::INT IS NULL OR c.id_zona = $2)
+          AND ($2::INT[] IS NULL OR c.id_zona = ANY($2))
         ORDER BY c.estado DESC, c.id_zona, c.tipo_camara, c.nombre_camara
         `,
-        [camaras, zonaActual()]
+        [camaras, zonasActuales()]
     );
     return result.rows;
 };
@@ -63,10 +63,10 @@ const getCamarasByTipo = async (tipo_camara, camaras = null) => {
         WHERE c.tipo_camara = $1
           AND c.estado = 1
           AND ($2::INT[] IS NULL OR c.id_camara = ANY($2))
-          AND ($3::INT IS NULL OR c.id_zona = $3)
+          AND ($3::INT[] IS NULL OR c.id_zona = ANY($3))
         ORDER BY c.nombre_camara
         `,
-        [tipo_camara, camaras, zonaActual()]
+        [tipo_camara, camaras, zonasActuales()]
     );
     return result.rows;
 };

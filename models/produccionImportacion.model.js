@@ -1,5 +1,5 @@
 import { db } from "../database/connection.database.js";
-import { zonaActual } from "../utils/contextoZona.js";
+import { zonasActuales } from "../utils/contextoZona.js";
 
 // ============================================================================
 // PRODUCCIÓN · IMPORTACIÓN DESDE EXCEL Y ASIGNACIÓN DE CÁMARA
@@ -184,13 +184,13 @@ const getSinCamara = async ({ semana = null, fecha_empaque = null } = {}) => {
          WHERE p.id_camara IS NULL AND p.estado <> 0
            AND ($1::INT  IS NULL OR p.semana = $1)
            AND ($2::DATE IS NULL OR p.fecha_empaque = $2)
-           AND ($3::INT  IS NULL OR f.zona = $3)
+           AND ($3::INT[] IS NULL OR f.zona = ANY($3))
            AND NOT EXISTS (
                SELECT 1 FROM recepciones r
                WHERE r.id_produccion = p.id_produccion AND r.estado = 1
            )
          ORDER BY p.fecha_empaque, p.fecha_entrega NULLS LAST, p.id_produccion`,
-        [semana, fecha_empaque, zonaActual()]
+        [semana, fecha_empaque, zonasActuales()]
     );
     return result.rows;
 };
@@ -206,9 +206,9 @@ const getCamarasPreenfrio = async () => {
          FROM vw_disponibilidad_camaras v
          JOIN camaras c ON c.id_camara = v.id_camara
          WHERE v.tipo_camara IN (1, 2) AND v.estado = 1
-           AND ($1::INT IS NULL OR c.id_zona = $1)
+           AND ($1::INT[] IS NULL OR c.id_zona = ANY($1))
          ORDER BY v.tipo_camara, v.nombre_camara`,
-        [zonaActual()]
+        [zonasActuales()]
     );
     return result.rows;
 };
@@ -218,8 +218,8 @@ const getCamaraById = async (ejecutor, id_camara) => {
     const result = await ejecutor.query(
         `SELECT id_camara, nombre_camara, tipo_camara, estado, capacidad_max_tarimas, id_zona
          FROM camaras
-         WHERE id_camara = $1 AND ($2::INT IS NULL OR id_zona = $2)`,
-        [id_camara, zonaActual()]
+         WHERE id_camara = $1 AND ($2::INT[] IS NULL OR id_zona = ANY($2))`,
+        [id_camara, zonasActuales()]
     );
     return result.rows[0];
 };
@@ -233,11 +233,11 @@ const getParaAsignar = async (ejecutor, ids) => {
                   WHERE r.id_produccion = p.id_produccion AND r.estado = 1)::INT AS recepciones
          FROM produccion p
          WHERE p.id_produccion = ANY($1::INT[])
-           AND ($2::INT IS NULL OR EXISTS (
-               SELECT 1 FROM fincas f WHERE f.id_finca = p.id_finca AND f.zona = $2
+           AND ($2::INT[] IS NULL OR EXISTS (
+               SELECT 1 FROM fincas f WHERE f.id_finca = p.id_finca AND f.zona = ANY($2)
            ))
          FOR UPDATE`,
-        [ids, zonaActual()]
+        [ids, zonasActuales()]
     );
     return result.rows;
 };

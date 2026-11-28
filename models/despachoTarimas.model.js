@@ -1,5 +1,5 @@
 import { db } from "../database/connection.database.js";
-import { zonaActual } from "../utils/contextoZona.js";
+import { zonasActuales } from "../utils/contextoZona.js";
 
 // ============================================================================
 // DESPACHO POR TARIMA DE BLOQUE, A GRANEL Y DIRECTO DE FINCA
@@ -28,9 +28,9 @@ const zona = () => process.env.ZONA_HORARIA || "America/Mexico_City";
 
 // Condición de zona sobre una producción (alias pz/fz para no chocar)
 const ZONA_PRODUCCION = (columnaProduccion, param) => `
-    ($${param}::INT IS NULL OR EXISTS (
+    ($${param}::INT[] IS NULL OR EXISTS (
         SELECT 1 FROM produccion pz JOIN fincas fz ON fz.id_finca = pz.id_finca
-        WHERE pz.id_produccion = ${columnaProduccion} AND fz.zona = $${param}
+        WHERE pz.id_produccion = ${columnaProduccion} AND fz.zona = ANY($${param})
     ))`;
 
 // ----------------------------------------------------------------------------
@@ -85,7 +85,7 @@ const getTarimasDisponibles = async (id_cc, todos, camaras = null) =>
                 SUM(d.cantidad_cajas) AS cajas,
                 MIN(p.fecha_empaque) AS fecha_empaque,
                 BOOL_OR(p.id_cc = $1) AS del_cliente,
-                BOOL_OR($5::INT IS NULL OR f.zona = $5) AS de_la_zona
+                BOOL_OR($5::INT[] IS NULL OR f.zona = ANY($5)) AS de_la_zona
             FROM bloques_tarimas_detalle d
             JOIN produccion p          ON p.id_produccion = d.id_produccion
             LEFT JOIN sku_pt s         ON s.id_sku        = p.id_sku
@@ -105,7 +105,7 @@ const getTarimasDisponibles = async (id_cc, todos, camaras = null) =>
           AND ($2::BOOLEAN OR l.del_cliente)
         ORDER BY l.fecha_empaque NULLS LAST, b.codigo_bloque, t.posicion
         `,
-        [id_cc, todos, camaras, zona(), zonaActual()]
+        [id_cc, todos, camaras, zona(), zonasActuales()]
     )).rows;
 
 // Resumen de la fruta del cliente en cámara que NO está armada en bloques.
@@ -135,7 +135,7 @@ const getSinBloque = async (id_cc, camaras = null) =>
         LEFT JOIN blo ON blo.id_camara = inv.id_camara AND blo.id_produccion = inv.id_produccion
         WHERE inv.cajas - COALESCE(blo.cajas, 0) > 0
         `,
-        [id_cc, camaras, zonaActual()]
+        [id_cc, camaras, zonasActuales()]
     )).rows[0];
 
 // ----------------------------------------------------------------------------
@@ -192,7 +192,7 @@ const getGranelDisponible = async (id_cc, todos, camaras = null) =>
         WHERE inv.cajas - COALESCE(blo.cajas, 0) > 0
         ORDER BY (inv.id_cc IS DISTINCT FROM $1), inv.fecha_empaque, inv.codigo_lote, inv.nombre_camara
         `,
-        [id_cc, todos, camaras, zonaActual()]
+        [id_cc, todos, camaras, zonasActuales()]
     )).rows;
 
 // ----------------------------------------------------------------------------
@@ -210,7 +210,7 @@ const getDirectoDisponible = async (id_cc, todos) =>
           AND ${ZONA_PRODUCCION("v.id_produccion", 3)}
         ORDER BY (v.id_cc IS DISTINCT FROM $1), v.fecha_empaque, v.codigo_lote
         `,
-        [id_cc, todos, zonaActual()]
+        [id_cc, todos, zonasActuales()]
     )).rows;
 
 // Destinos que tienen fruta directa pendiente (para el paso 1 del asistente)
@@ -228,7 +228,7 @@ const getClientesDirecto = async () =>
         GROUP BY v.id_cc, v.cliente, v.cedis, v.acronimo_cc
         ORDER BY MIN(v.fecha_entrega) NULLS LAST, v.cliente, v.cedis
         `,
-        [zonaActual()]
+        [zonasActuales()]
     )).rows;
 
 // ----------------------------------------------------------------------------
@@ -307,9 +307,9 @@ const getProduccionesGranel = async (c, ids) =>
         JOIN fincas f ON f.id_finca = p.id_finca
         LEFT JOIN cedis_cliente cc ON cc.id_cc = p.id_cc
         WHERE p.id_produccion = ANY($1::INT[])
-          AND ($2::INT IS NULL OR f.zona = $2)
+          AND ($2::INT[] IS NULL OR f.zona = ANY($2))
         `,
-        [ids, zonaActual()]
+        [ids, zonasActuales()]
     )).rows;
 
 // Producción directa elegida, bloqueada, con lo pendiente.
@@ -326,11 +326,11 @@ const bloquearDirectas = async (c, ids) =>
         JOIN fincas f ON f.id_finca = p.id_finca
         LEFT JOIN cedis_cliente cc ON cc.id_cc = p.id_cc
         WHERE p.id_produccion = ANY($1::INT[])
-          AND ($2::INT IS NULL OR f.zona = $2)
+          AND ($2::INT[] IS NULL OR f.zona = ANY($2))
         ORDER BY p.id_produccion
         FOR UPDATE OF p
         `,
-        [ids, zonaActual()]
+        [ids, zonasActuales()]
     )).rows;
 
 // Línea directa: sin montón ni cámara. El trigger valida lo pendiente.

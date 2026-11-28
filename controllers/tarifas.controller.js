@@ -1,6 +1,6 @@
 import { db } from "../database/connection.database.js";
 import m from "../models/tarifas.model.js";
-import { zonaActual } from "../utils/contextoZona.js";
+import { zonasActuales } from "../utils/contextoZona.js";
 
 // ============================================================================
 // RUTAS Y TARIFAS
@@ -69,8 +69,8 @@ const enTransaccion = async (fn) => {
 };
 
 const validarZona = (id_zona) => {
-    const z = zonaActual();
-    if (z !== null && z !== undefined && Number(z) !== Number(id_zona)) falla("Solo puedes capturar tarifas de tu zona", 403);
+    const z = zonasActuales();
+    if (z !== null && !z.includes(Number(id_zona))) falla("Solo puedes capturar tarifas de tu zona", 403);
 };
 
 const tomarTarifa = async (client, id) => {

@@ -1,5 +1,5 @@
 import { db } from "../database/connection.database.js";
-import { zonaActual } from "../utils/contextoZona.js";
+import { zonasActuales } from "../utils/contextoZona.js";
 
 // ============================================================================
 // FLETES PLANEADOS (BORRADOR) · COLIMA
@@ -20,7 +20,7 @@ import { zonaActual } from "../utils/contextoZona.js";
 // Desviación y motivos del BORRADOR: los decide el backend.
 //
 // ZONA: solo producción de Colima, y además la de la zona del usuario
-// (zonaActual() = null → ve todas).
+// (zonasActuales() = null → ve todas).
 // ============================================================================
 
 export const ZONA_COLIMA = 2;
@@ -117,14 +117,14 @@ const getLineasSinFlete = async ({ semana = null, fecha_empaque = null }) =>
     (await db.query(
         `${SELECT_LINEA}
          WHERE p.id_zona = $1
-           AND ($2::INT IS NULL OR p.id_zona = $2)
+           AND ($2::INT[] IS NULL OR p.id_zona = ANY($2))
            AND p.estado <> 0
            AND ${SIN_FLETE}
            AND NOT ${YA_DESPACHADA}
            AND ($3::INT  IS NULL OR p.semana = $3)
            AND ($4::DATE IS NULL OR p.fecha_empaque = $4)
          ORDER BY cc.acronimo, p.fecha_empaque, f.nombre, p.id_produccion`,
-        [ZONA_COLIMA, zonaActual(), semana, fecha_empaque]
+        [ZONA_COLIMA, zonasActuales(), semana, fecha_empaque]
     )).rows;
 
 // Bloquea y trae las líneas para validar (solo de la zona del usuario)
@@ -136,9 +136,9 @@ const getLineasParaFlete = async (client, ids) =>
          FROM produccion p
          LEFT JOIN fletes fx ON fx.id_flete = p.id_flete
          WHERE p.id_produccion = ANY($1::INT[])
-           AND ($2::INT IS NULL OR p.id_zona = $2)
+           AND ($2::INT[] IS NULL OR p.id_zona = ANY($2))
          FOR UPDATE OF p`,
-        [ids, zonaActual()]
+        [ids, zonasActuales()]
     )).rows;
 
 // ----------------------------------------------------------------------------
@@ -187,19 +187,19 @@ const getBorradores = async () =>
         LEFT JOIN motivos_desviacion m2 ON m2.id_motivo = f.id_motivo_n2
         LEFT JOIN motivos_desviacion m3 ON m3.id_motivo = f.id_motivo_n3
         WHERE f.tipo = 1 AND f.estado = $1 AND f.id_zona = $2
-          AND ($3::INT IS NULL OR f.id_zona = $3)
+          AND ($3::INT[] IS NULL OR f.id_zona = ANY($3))
         ORDER BY f.fecha, f.id_flete
         `,
-        [ESTADO_BORRADOR, ZONA_COLIMA, zonaActual()]
+        [ESTADO_BORRADOR, ZONA_COLIMA, zonasActuales()]
     )).rows;
 
 const bloquearBorrador = async (client, id_flete) =>
     (await client.query(
         `SELECT id_flete, tipo, estado, id_zona, id_cc
          FROM fletes
-         WHERE id_flete = $1 AND tipo = 1 AND ($2::INT IS NULL OR id_zona = $2)
+         WHERE id_flete = $1 AND tipo = 1 AND ($2::INT[] IS NULL OR id_zona = ANY($2))
          FOR UPDATE`,
-        [id_flete, zonaActual()]
+        [id_flete, zonasActuales()]
     )).rows[0];
 
 // Motivos de nivel 2 y 3 (para validar que vengan del nivel correcto)

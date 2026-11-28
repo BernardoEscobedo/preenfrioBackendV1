@@ -1,7 +1,7 @@
 import { db } from "../database/connection.database.js";
 import m, { ESTADOS_EDITABLES } from "../models/costosTransporte.model.js";
 import mDespacho from "../models/despachoCompleto.model.js";
-import { zonaActual } from "../utils/contextoZona.js";
+import { zonasActuales } from "../utils/contextoZona.js";
 
 // ============================================================================
 // COSTOS DE TRANSPORTE · coordinación de transporte
@@ -76,8 +76,8 @@ const enTransaccion = async (req, motivo, fn) => {
 };
 
 const validarZona = (id_zona) => {
-    const z = zonaActual();
-    if (z !== null && z !== undefined && Number(z) !== Number(id_zona)) falla("Ese registro es de otra zona", 403);
+    const z = zonasActuales();
+    if (z !== null && !z.includes(Number(id_zona))) falla("Ese registro es de otra zona", 403);
 };
 
 // ----------------------------------------------------------------------------

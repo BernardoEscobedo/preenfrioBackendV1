@@ -1,5 +1,5 @@
 import { db } from "../database/connection.database.js";
-import { zonaActual } from "../utils/contextoZona.js";
+import { zonasActuales } from "../utils/contextoZona.js";
 
 // ============================================================================
 // COSTOS DE TRANSPORTE · coordinación de transporte
@@ -20,7 +20,7 @@ import { zonaActual } from "../utils/contextoZona.js";
 // Presupuesto: lo pone la BD (trg_fletes_despacho). Desviación y estado:
 // trg_fletes_desviacion (viaje + gastos adicionales contra la tarifa).
 //
-// ZONA: zonaActual() limita al usuario a su zona (null = todas).
+// ZONA: zonasActuales() limita al usuario a su zona (null = todas).
 // Fechas como texto 'AAAA-MM-DD' para no arrastrar desfases de zona horaria.
 // ============================================================================
 
@@ -30,7 +30,7 @@ export const ESTADOS_EDITABLES = [1, 2, 4];
 // Catálogos
 // ----------------------------------------------------------------------------
 const getCatalogos = async () => {
-    const z = zonaActual();
+    const z = zonasActuales();
     const [lineas, conceptos, motivos, relaciones, n1, zonas, cedis] = await Promise.all([
         db.query(`SELECT id_linea_fletera, razon_social FROM lineas_fleteras WHERE estado = 1 ORDER BY razon_social`),
         db.query(
@@ -43,7 +43,7 @@ const getCatalogos = async () => {
         ),
         db.query(`SELECT id_padre, id_hijo FROM motivos_relacion`),
         db.query(`SELECT id_motivo, clave FROM motivos_desviacion WHERE clave IN ('fuera_presupuesto', 'no_planeado')`),
-        db.query(`SELECT id_zona, nombre FROM zonas WHERE estado = 1 AND ($1::INT IS NULL OR id_zona = $1) ORDER BY id_zona`, [z]),
+        db.query(`SELECT id_zona, nombre FROM zonas WHERE estado = 1 AND ($1::INT[] IS NULL OR id_zona = ANY($1)) ORDER BY id_zona`, [z]),
         db.query(`SELECT id_cc, cliente, cedis, acronimo FROM cedis_cliente WHERE estado = 1 ORDER BY acronimo, cliente, cedis`)
     ]);
     const clave = Object.fromEntries(n1.rows.map((r) => [r.clave, r.id_motivo]));
@@ -56,7 +56,7 @@ const getCatalogos = async () => {
         id_motivo_no_planeado: clave.no_planeado ?? null,
         zonas: zonas.rows,
         cedis: cedis.rows,
-        zona_fija: z
+        zona_fija: z && z.length === 1 ? z[0] : null
     };
 };
 
@@ -125,12 +125,12 @@ const getPendientes = async ({ desde = null, hasta = null, buscar = null }) =>
                  AND ($3::DATE IS NULL OR d.fecha_despacho <= $3)`
             ) +
                 `
-            WHERE ($1::INT IS NULL OR b.id_zona = $1)
+            WHERE ($1::INT[] IS NULL OR b.id_zona = ANY($1))
               AND ($4::TEXT IS NULL OR concat_ws(' ', b.folio_despacho, b.cliente, b.cedis, b.acronimo_cc,
                                                  b.razon_social, b.cita, b.orden_venta) ILIKE '%' || $4 || '%')
             ORDER BY b.fecha_despacho, b.folio_despacho
             LIMIT 500`,
-            [zonaActual(), desde, hasta, buscar]
+            [zonasActuales(), desde, hasta, buscar]
         )
     ).rows;
 
@@ -174,7 +174,7 @@ const getFletes = async ({ estado = "activos", desde = null, hasta = null, busca
         await db.query(
             `${SELECT_FLETE}
              WHERE v.tipo IN (1, 2, 3) AND v.estado <> 5
-               AND ($1::INT IS NULL OR v.id_zona = $1)
+               AND ($1::INT[] IS NULL OR v.id_zona = ANY($1))
                AND (CASE $2::TEXT
                         WHEN 'todos'    THEN TRUE
                         WHEN 'activos'  THEN v.estado IN (1, 2, 4)
@@ -187,7 +187,7 @@ const getFletes = async ({ estado = "activos", desde = null, hasta = null, busca
                                                   v.acronimo_cc, v.razon_social, d.cita, d.orden_venta) ILIKE '%' || $5 || '%')
              ORDER BY v.fecha DESC, v.id_flete DESC
              LIMIT 500`,
-            [zonaActual(), estado, desde, hasta, buscar]
+            [zonasActuales(), estado, desde, hasta, buscar]
         )
     ).rows;
 
@@ -203,8 +203,8 @@ const getResumen = async () =>
                     COUNT(*) FILTER (WHERE estado = 3)::INT AS autorizados
              FROM fletes
              WHERE tipo IN (1, 2, 3) AND estado <> 5
-               AND ($1::INT IS NULL OR id_zona = $1)`,
-            [zonaActual()]
+               AND ($1::INT[] IS NULL OR id_zona = ANY($1))`,
+            [zonasActuales()]
         )
     ).rows[0];
 
