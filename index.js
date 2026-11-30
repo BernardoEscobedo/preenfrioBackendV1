@@ -38,6 +38,7 @@ import tarifasRouter from "./routes/tarifas.route.js";
 import motivosRouter from "./routes/motivos.route.js";
 import costosTransporteRouter from "./routes/costosTransporte.route.js";
 import permisosRouter from "./routes/permisos.route.js";
+import despachoEvidenciasRouter from "./routes/despachoEvidencias.route.js";
 
 // ============================================================================
 // VERIFICACIÓN DE ARRANQUE
@@ -132,6 +133,7 @@ app.use(`${API}/permisos`, permisosRouter);
 app.use(`${API}/evidencias-r2`, evidenciasR2Router);
 app.use(`${API}/evidencias`, evidenciasRouter);
 app.use(`${API}/bajas`, bajasRouter);
+app.use(`${API}/despacho-evidencias`, despachoEvidenciasRouter);
 
 app.get(`${API}/health`, (req, res) => {
     res.status(200).json({

@@ -23,6 +23,8 @@ import { aFechaISO, esFechaFutura } from "../utils/fechas.js";
 //     cajas: [ { id } | { nuevo: { placas, numero_economico, largo_pies? } } ]
 //   },
 //   inspeccion: [{ inocuidad: 1, observaciones? }]   una por caja
+//   evidencias: [{ token_carga, item_id }]           fotos de inocuidad y carga
+//                                                    (ya subidas; las revisa el controller)
 // }
 //
 // fecha_cita: la toma el asistente de Producción (fecha de entrega de la
@@ -38,6 +40,7 @@ const HORA = /^([01]\d|2[0-3]):([0-5]\d)(:([0-5]\d))?$/;
 const MAX_TARIMAS = 60;
 const MAX_DIRECTAS = 60;
 const MAX_GRANEL = 60;
+const MAX_EVIDENCIAS = 2 * 4 + 12 + 1;
 
 const entero = (v) => Number.isInteger(Number(v)) && Number(v) > 0;
 const texto = (v) => (v === undefined || v === null ? "" : String(v).trim());
@@ -196,6 +199,16 @@ export const validarDespachoCompleto = (req, res, next) => {
         inspeccion.push({ inocuidad: 1, observaciones: obs || null });
     }
 
+    // ---- Evidencias (la forma; el controller verifica cada archivo) ----
+    if (!Array.isArray(b.evidencias)) return error(res, "Faltan las evidencias del despacho");
+    if (b.evidencias.length > MAX_EVIDENCIAS) return error(res, `Máximo ${MAX_EVIDENCIAS} evidencias por despacho`);
+    const evidencias = [];
+    for (const [i, e] of b.evidencias.entries()) {
+        if (!e || typeof e.token_carga !== "string" || !e.token_carga) return error(res, `Evidencia ${i + 1}: falta su comprobante`);
+        if (typeof e.item_id !== "string" || !e.item_id || e.item_id.length > 500) return error(res, `Evidencia ${i + 1}: archivo inválido`);
+        evidencias.push({ token_carga: e.token_carga, item_id: e.item_id });
+    }
+
     req.body = {
         id_cc: Number(b.id_cc),
         fecha_despacho: fecha,
@@ -216,7 +229,8 @@ export const validarDespachoCompleto = (req, res, next) => {
             tipo_unidad: tipo,
             cajas
         },
-        inspeccion
+        inspeccion,
+        evidencias
     };
     next();
 };

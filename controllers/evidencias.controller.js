@@ -188,6 +188,8 @@ const crearSesion = async (req, res) => {
         const token_carga = jwt.sign(
             {
                 proposito: PROPOSITO_TOKEN,
+                // Comprobante de carga: lo exige fn_validar_evidencia
+                id_carga: crypto.randomUUID(),
                 origen,
                 id_padre: Number(id),
                 id_pulpeo_detalle: id_pulpeo_detalle ?? null,
@@ -254,6 +256,9 @@ const confirmarCarga = async (req, res) => {
 
         if (datos.proposito !== PROPOSITO_TOKEN) {
             return res.status(400).json({ error: "Comprobante de carga inválido" });
+        }
+        if (!datos.id_carga) {
+            return res.status(400).json({ error: "El comprobante es de una versión anterior. Vuelve a subir el archivo." });
         }
 
         // Solo quien pidió la sesión puede confirmarla
@@ -339,6 +344,7 @@ const confirmarCarga = async (req, res) => {
             tamano_bytes: Number(archivo.size),
             sharepoint_drive_id: idBiblioteca(),
             sharepoint_item_id: archivo.id,
+            token_carga_id: datos.id_carga,
             web_url: archivo.webUrl ?? null,
             descripcion: datos.descripcion,
             id_usuario: req.id_usuario

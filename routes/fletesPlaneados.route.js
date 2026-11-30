@@ -11,13 +11,11 @@ import { cargarAlcance } from "../middlewares/alcance.middleware.js";
 
 // ============================================================================
 // FLETES PLANEADOS (BORRADOR) · COLIMA  ·  v3
-//   produccion.planear_flete   todo el módulo
-//   produccion.asignar_camara  SOLO GET /catalogos (lectura)
+//   produccion.planear_flete   todo el módulo (también /catalogos)
 // ============================================================================
-// /catalogos también acepta asignar_camara: la pestaña "Asignar preenfrío"
-// los carga al abrir, y un usuario que asigna cámara pero no planea fletes
-// (ej. coordinador de Chiapas) recibía 403. Crear, editar y cancelar siguen
-// exigiendo planear_flete.
+// v4 · /catalogos ya NO acepta asignar_camara: la pestaña "Flete Colima"
+// solo la carga quien tiene planear_flete y la zona Colima (lo decide el
+// front con los permisos de la sesión), así que nadie más necesita leerlos.
 //
 // v3 · SE RETIRA soloRolesFlete (roles 1, 2 y 6 fijos en código).
 // cargarAlcance deja la zona del usuario para filtrar (zonaActual()).
@@ -29,9 +27,7 @@ import { cargarAlcance } from "../middlewares/alcance.middleware.js";
 
 const router = Router();
 const base = [verifyToken, requierePermiso("produccion.planear_flete"), cargarAlcance];
-const lectura = [verifyToken, requierePermiso("produccion.planear_flete", "produccion.asignar_camara"), cargarAlcance];
-
-router.get("/catalogos", ...lectura, c.getCatalogos);
+router.get("/catalogos", ...base, c.getCatalogos);
 router.get("/tarifa", ...base, validarTarifa, c.getTarifa);
 router.get("/sin-flete", ...base, validarFiltrosSinFlete, c.getSinFlete);
 router.get("/", ...base, c.getBorradores);

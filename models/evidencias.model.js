@@ -93,6 +93,7 @@ const contar = async (origen, id_padre) => {
             COUNT(*) FILTER (WHERE tipo_archivo = 2)::INT AS videos
         FROM ${tabla}
         WHERE ${llave} = $1
+          ${origen === "despachos" ? "AND categoria = 2" : ""}
         `,
         [id_padre]
     );
@@ -114,6 +115,7 @@ const crear = async (origen, datos) => {
         "tamano_bytes",
         "sharepoint_drive_id",
         "sharepoint_item_id",
+        "token_carga_id",
         "web_url",
         "descripcion",
         "id_usuario"
@@ -128,6 +130,7 @@ const crear = async (origen, datos) => {
         datos.tamano_bytes,
         datos.sharepoint_drive_id,
         datos.sharepoint_item_id,
+        datos.token_carga_id,
         datos.web_url,
         datos.descripcion,
         datos.id_usuario

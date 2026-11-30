@@ -16,8 +16,8 @@ export const LIMITES = {
     FOTO_BYTES: 10 * 1024 * 1024,     // 10 MB
     VIDEO_BYTES: 200 * 1024 * 1024,   // 200 MB
 
-    // Por documento
-    FOTOS_POR_DESPACHO: 3,
+    // Por documento (despacho: solo CARGA; la inocuidad se sube en el asistente)
+    FOTOS_POR_DESPACHO: 12,
     VIDEOS_POR_DESPACHO: 1,
     FOTOS_POR_PULPEO: 3,
     VIDEOS_POR_PULPEO: 1

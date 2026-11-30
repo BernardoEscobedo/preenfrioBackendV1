@@ -1,6 +1,8 @@
 import { db } from "../database/connection.database.js";
 import m from "../models/despachoCompleto.model.js";
 import t from "../models/despachoTarimas.model.js";
+import { idBiblioteca } from "../utils/sharepoint.js";
+import { verificarEvidencias, descartarEvidencias, ErrorEvidencia, CATEGORIAS } from "./despachoEvidencias.controller.js";
 
 // ============================================================================
 // DESPACHO EN UN PASO (asistente) · operativo+
@@ -21,7 +23,11 @@ import t from "../models/despachoTarimas.model.js";
 //        · DIRECTO de finca → líneas sin cámara (origen 2); no hay
 //          inventario que descontar, el trigger valida lo pendiente
 //   6. las tarimas salen de su bloque (y el bloque vacío se desarma)
-//   7. el cierre (trg_validar_cierre y trg_validar_cierre_full)
+//   7. las EVIDENCIAS: 4 fotos de inocuidad por caja y las de la carga
+//      (máx. 12 fotos y 1 video). Se suben ANTES desde el asistente
+//      (despacho-evidencias/sesion) y se verifican antes de la transacción;
+//      si el despacho no se guarda, los archivos se borran.
+//   8. el cierre (trg_validar_cierre y trg_validar_cierre_full)
 //
 // Un mismo camión puede llevar de los tres orígenes.
 //
@@ -239,6 +245,16 @@ const crearDespachoCompleto = async (req, res) => {
     if (!req.id_usuario) {
         return res.status(401).json({ error: "No se pudo identificar al usuario de la sesión" });
     }
+    // ---- Evidencias: se revisan antes de tocar la BD ----
+    let evidencias;
+    try {
+        evidencias = await verificarEvidencias(d.evidencias, { id_usuario: req.id_usuario, tipo_unidad: d.transporte.tipo_unidad });
+    } catch (error) {
+        if (error instanceof ErrorEvidencia) return res.status(error.status).json({ error: `${error.message} No se guardó nada.` });
+        console.error("Error al verificar evidencias:", error);
+        return res.status(500).json({ error: "Error al verificar las evidencias. No se guardó nada." });
+    }
+
     const client = await db.connect();
     try {
         await client.query("BEGIN");
@@ -408,6 +424,28 @@ const crearDespachoCompleto = async (req, res) => {
             });
         }
 
+        // ---- Evidencias (inocuidad por caja y carga) ----
+        const drive = idBiblioteca();
+        for (const ev of evidencias) {
+            const inocuidad = ev.categoria === CATEGORIAS.INOCUIDAD;
+            await m.crearEvidencia(client, {
+                id_despacho: despacho.id_despacho,
+                tipo_archivo: ev.tipo_archivo,
+                categoria: ev.categoria,
+                num_caja: inocuidad ? ev.num_caja : null,
+                nombre_archivo: ev.archivo.name,
+                nombre_original: ev.nombre_original,
+                mime_type: ev.mime_real || ev.mime_type,
+                tamano_bytes: Number(ev.archivo.size),
+                sharepoint_drive_id: drive,
+                sharepoint_item_id: ev.archivo.id,
+                token_carga_id: ev.id_carga,
+                web_url: ev.archivo.webUrl ?? null,
+                descripcion: `Despacho ${despacho.folio_despacho} · ${inocuidad ? `inocuidad caja ${ev.num_caja}` : ev.tipo_archivo === 2 ? "video de la carga" : "carga"}`,
+                id_usuario: req.id_usuario
+            });
+        }
+
         // ---- Auditoría de reasignación y cierre ----
         if (deOtroCliente.length) {
             await m.insertarAuditoria(client, {
@@ -436,6 +474,7 @@ const crearDespachoCompleto = async (req, res) => {
             const cj = d.lineas_directas.reduce((s, l) => s + l.cantidad_cajas, 0);
             avisos.push(`${d.lineas_directas.length} lote(s) directo de finca: ${cj} cajas.`);
         }
+        avisos.push(`${evidencias.length} evidencia(s) guardada(s): inocuidad y carga.`);
 
         res.status(201).json({
             mensaje: `Despacho ${completo.folio_despacho} confirmado: ${completo.cantidad_tarimas} tarimas y ${completo.cantidad_cajas} cajas salieron a ${completo.cliente} · ${completo.cedis}`,
@@ -444,6 +483,8 @@ const crearDespachoCompleto = async (req, res) => {
         });
     } catch (error) {
         await client.query("ROLLBACK");
+        // El despacho no se guardó: sus fotos tampoco se quedan
+        await descartarEvidencias(evidencias);
         if (error instanceof ErrorNegocio) {
             return res.status(error.status).json({ error: `${error.message}. No se guardó nada.` });
         }

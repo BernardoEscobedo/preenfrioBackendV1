@@ -245,7 +245,23 @@ const cerrar = async (c, id_despacho, confirmarReasignacion) => {
 const getDespacho = async (id_despacho) =>
     (await db.query(`SELECT * FROM vw_despachos WHERE id_despacho = $1`, [id_despacho])).rows[0];
 
+// Evidencia del asistente (inocuidad por caja o carga). token_carga_id es
+// el comprobante de carga que exige fn_validar_evidencia.
+const crearEvidencia = async (c, e) =>
+    (await c.query(
+        `INSERT INTO despachos_evidencia (
+            id_despacho, tipo_archivo, categoria, num_caja, nombre_archivo, nombre_original,
+            mime_type, tamano_bytes, sharepoint_drive_id, sharepoint_item_id, token_carga_id,
+            web_url, descripcion, id_usuario
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+         RETURNING id_evidencia`,
+        [e.id_despacho, e.tipo_archivo, e.categoria, e.num_caja, e.nombre_archivo, e.nombre_original,
+         e.mime_type, e.tamano_bytes, e.sharepoint_drive_id, e.sharepoint_item_id, e.token_carga_id,
+         e.web_url, e.descripcion, e.id_usuario]
+    )).rows[0];
+
 const despachoCompletoModel = {
+    crearEvidencia,
     placaNormal,
     getLinea,
     getCedis,
