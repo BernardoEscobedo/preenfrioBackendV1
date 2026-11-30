@@ -1,9 +1,8 @@
 import "dotenv/config";
-
 import express from "express";
 import cors from "cors";
 import "./database/connection.database.js";
-import { sharepointConfigurado } from "./utils/sharepoint.js";
+import { sharepointConfigurado, nombreAlmacenamiento, usaR2 } from "./utils/sharepoint.js";
 import authRouter from "./routes/auth.route.js";
 import empleadosRouter from "./routes/empleados.route.js";
 import usuariosRouter from "./routes/usuarios.route.js";
@@ -26,6 +25,7 @@ import bloquesRouter from "./routes/bloques.route.js";
 import pulpeosRouter from "./routes/pulpeos.route.js";
 import mantenimientosRouter from "./routes/mantenimientos.route.js";
 import evidenciasRouter from "./routes/evidencias.route.js";
+import evidenciasR2Router from "./routes/evidenciasR2.route.js";
 import bajasRouter from "./routes/bajas.route.js";
 import produccionImportacionRouter from "./routes/produccionImportacion.route.js";
 import tarimasRouter from "./routes/tarimas.route.js";
@@ -39,7 +39,6 @@ import motivosRouter from "./routes/motivos.route.js";
 import costosTransporteRouter from "./routes/costosTransporte.route.js";
 import permisosRouter from "./routes/permisos.route.js";
 
-
 // ============================================================================
 // VERIFICACIÓN DE ARRANQUE
 // ============================================================================
@@ -50,10 +49,16 @@ if (!process.env.JWT_SECRET) {
     process.exit(1);
 }
 
-// SharePoint es opcional para arrancar: sin él todo funciona menos las
-// evidencias, que responden 503 con un mensaje claro.
+// El almacenamiento de evidencias es opcional para arrancar: sin él todo
+// funciona menos las evidencias, que responden 503 con un mensaje claro.
+//   ALMACENAMIENTO=r2          → R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET
+//   ALMACENAMIENTO=sharepoint  → SP_TENANT_ID, SP_CLIENT_ID, SP_CLIENT_SECRET, SP_DRIVE_ID
 if (!sharepointConfigurado()) {
-    console.warn("⚠️  SharePoint no configurado (SP_TENANT_ID, SP_CLIENT_ID, SP_CLIENT_SECRET, SP_DRIVE_ID): las evidencias estarán deshabilitadas.");
+    console.warn(
+        usaR2()
+            ? "⚠️  Cloudflare R2 no configurado (R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET): las evidencias estarán deshabilitadas."
+            : "⚠️  SharePoint no configurado (SP_TENANT_ID, SP_CLIENT_ID, SP_CLIENT_SECRET, SP_DRIVE_ID): las evidencias estarán deshabilitadas."
+    );
 }
 
 const app = express();
@@ -82,7 +87,8 @@ app.use(
 );
 
 // 10mb pensando en cargas masivas de producción desde Excel. Las fotos y
-// videos NO pasan por aquí: van directo del navegador a SharePoint.
+// videos van directo a SharePoint o, con R2, por pedazos a
+// /evidencias-r2 (ruta con su propio lector de binario).
 app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ extended: true, limit: "10mb" }));
 
@@ -123,17 +129,17 @@ app.use(`${API}/tarifas`, tarifasRouter);
 app.use(`${API}/motivos-desviacion`, motivosRouter);
 app.use(`${API}/costos-transporte`, costosTransporteRouter);
 app.use(`${API}/permisos`, permisosRouter);
-
-
-
+app.use(`${API}/evidencias-r2`, evidenciasR2Router);
 app.use(`${API}/evidencias`, evidenciasRouter);
 app.use(`${API}/bajas`, bajasRouter);
+
 app.get(`${API}/health`, (req, res) => {
     res.status(200).json({
         estado: "ok",
         servicio: "Preenfrío API",
         version: "3.0",
-        sharepoint: sharepointConfigurado(),
+        almacenamiento: nombreAlmacenamiento(),
+        almacenamiento_configurado: sharepointConfigurado(),
         hora: new Date().toISOString()
     });
 });
@@ -141,7 +147,6 @@ app.get(`${API}/health`, (req, res) => {
 // ============================================================================
 // MANEJO DE ERRORES
 // ============================================================================
-
 app.use((req, res) => {
     res.status(404).json({
         error: `Ruta no encontrada: ${req.method} ${req.originalUrl}`
@@ -154,19 +159,15 @@ app.use((err, req, res, next) => {
             error: "El cuerpo de la petición no es un JSON válido"
         });
     }
-
     if (err.type === "entity.too.large") {
         return res.status(413).json({
             error: "La petición excede el tamaño permitido (10 MB)"
         });
     }
-
     if (err.message?.startsWith("Origen no permitido")) {
         return res.status(403).json({ error: err.message });
     }
-
     console.error("❌ Error no controlado:", err);
-
     res.status(500).json({
         error: "Error interno del servidor",
         detalle: process.env.NODE_ENV === "production" ? undefined : err.message
@@ -180,6 +181,7 @@ app.listen(PORT, () => {
     console.log(`🚀 Servidor corriendo en puerto ${PORT}`);
     console.log(`   API:  http://localhost:${PORT}${API}`);
     console.log(`   CORS: ${origenesPermitidos.join(", ")}`);
-    console.log(`   SharePoint: ${sharepointConfigurado() ? "configurado" : "NO configurado"}`);
+    console.log(`   Evidencias: ${nombreAlmacenamiento()} · ${sharepointConfigurado() ? "configurado" : "NO configurado"}`);
 });
+
 iniciarActivadorProgramados();

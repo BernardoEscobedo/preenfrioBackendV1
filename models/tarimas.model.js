@@ -13,6 +13,8 @@ import { db } from "../database/connection.database.js";
 //   · En preenfrío las horas cuentan desde fecha_hora_ingreso (alerta de
 //     5 horas); en conservación, desde fecha_hora_traslado.
 //   · El pulpeo de tarima SIEMPRE lleva foto: lo exige un trigger diferido.
+//   · La evidencia lleva su comprobante de carga (token_carga_id): lo exige
+//     fn_validar_evidencia.
 //
 // "AHORA" EN LA ZONA DE OPERACIÓN
 //   Las horas se capturan en hora local. Para comparar contra ellas se usa
@@ -300,16 +302,17 @@ const crearDetallePulpeo = async (ejecutor, id_pulpeo, fecha_hora, temperatura, 
     }
 };
 
+// token_carga_id: comprobante de carga (lo exige fn_validar_evidencia)
 const crearEvidencia = async (ejecutor, d) =>
     (await ejecutor.query(
         `INSERT INTO pulpeos_evidencia (
             id_pulpeo, tipo_archivo, nombre_archivo, nombre_original, mime_type,
-            tamano_bytes, sharepoint_drive_id, sharepoint_item_id, web_url,
+            tamano_bytes, sharepoint_drive_id, sharepoint_item_id, token_carga_id, web_url,
             descripcion, id_usuario
-         ) VALUES ($1, 1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         ) VALUES ($1, 1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
          RETURNING id_evidencia`,
         [d.id_pulpeo, d.nombre_archivo, d.nombre_original, d.mime_type, d.tamano_bytes,
-         d.sharepoint_drive_id, d.sharepoint_item_id, d.web_url, d.descripcion, d.id_usuario]
+         d.sharepoint_drive_id, d.sharepoint_item_id, d.token_carga_id, d.web_url, d.descripcion, d.id_usuario]
     )).rows[0];
 
 // ----------------------------------------------------------------------------

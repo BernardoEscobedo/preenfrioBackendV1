@@ -4,6 +4,7 @@ import { db } from "../database/connection.database.js";
 import m from "../models/tarimas.model.js";
 import {
     sharepointConfigurado,
+    nombreAlmacenamiento,
     rutaEvidencias,
     crearSesionCarga,
     obtenerArchivo,
@@ -31,10 +32,16 @@ import { LIMITES } from "../middlewares/evidencias.middleware.js";
 //
 // PULPEO CON FOTO OBLIGATORIA (mismo esquema que evidencias)
 //   1. POST /tarimas/:id/pulpeo/sesion   lectura + datos de la foto
-//   2. El frontend sube la foto directo a SharePoint
+//   2. El frontend sube la foto (SharePoint o R2, según ALMACENAMIENTO)
 //   3. POST /tarimas/pulpeo/confirmar    { token_carga, item_id }
 //      → guarda pulpeo + desglose + foto JUNTOS. Un trigger diferido
 //        revierte todo si faltara la foto.
+//
+// COMPROBANTE DE CARGA (token_carga_id)
+//   fn_validar_evidencia exige que cada evidencia traiga el archivo y el id
+//   de su comprobante de carga, y lo registra en evidencias_archivos (cada
+//   comprobante sirve UNA sola vez). El id es un UUID que va dentro del
+//   token_carga firmado.
 // ============================================================================
 
 const PROPOSITO = "pulpeo_tarima";
@@ -48,6 +55,7 @@ class ErrorNegocio extends Error {
         this.status = status;
     }
 }
+
 const falla = (mensaje, status) => {
     throw new ErrorNegocio(mensaje, status);
 };
@@ -275,7 +283,6 @@ const agregarTarimas = async (req, res) => {
     const client = await db.connect();
     try {
         await client.query("BEGIN");
-
         const bloque = await m.getBloque(client, req.params.id, true);
         if (!bloque) falla("Bloque no encontrado", 404);
         if (Number(bloque.estado) !== 1) falla(`El bloque ${bloque.codigo_bloque} está desarmado`);
@@ -301,7 +308,6 @@ const agregarTarimas = async (req, res) => {
                 lotes: t.lotes
             });
         }
-
         await client.query("COMMIT");
         res.status(201).json({ mensaje: `${tarimas.length} tarima(s) agregadas al bloque ${bloque.codigo_bloque}` });
     } catch (error) {
@@ -321,7 +327,6 @@ const retirarTarima = async (req, res) => {
         if (!t) falla("Tarima no encontrada", 404);
         if (Number(t.estado) !== 1) falla("La tarima ya estaba retirada");
         if (sinAlcance(req, t.id_camara)) falla("No tienes acceso a esa tarima", 403);
-
         await m.retirarTarima(client, t.id_tarima);
         await client.query("COMMIT");
         res.status(200).json({ mensaje: `Tarima ${t.posicion} retirada del bloque ${t.codigo_bloque}. Sus pulpeos se conservan.` });
@@ -340,11 +345,10 @@ const crearSesionPulpeo = async (req, res) => {
     try {
         if (!sharepointConfigurado()) {
             return res.status(503).json({
-                error: "SharePoint todavía no está configurado en el servidor (variables SP_*). Sin él no se pueden guardar las fotos, y el pulpeo no se registra sin foto."
+                error: `El almacenamiento de evidencias (${nombreAlmacenamiento()}) no está configurado en el servidor. Sin él no se pueden guardar las fotos, y el pulpeo no se registra sin foto.`
             });
         }
         const { temperatura, fecha_hora, observaciones, foto } = req.body;
-
         const t = await m.getTarima(db, req.params.id);
         if (!t) falla("Tarima no encontrada", 404);
         if (Number(t.estado) !== 1 || Number(t.estado_bloque) !== 1) falla("La tarima ya no está en un bloque armado");
@@ -360,6 +364,8 @@ const crearSesionPulpeo = async (req, res) => {
         const token_carga = jwt.sign(
             {
                 proposito: PROPOSITO,
+                // Comprobante de carga: lo exige fn_validar_evidencia
+                id_carga: crypto.randomUUID(),
                 id_tarima: t.id_tarima,
                 temperatura,
                 fecha_hora,
@@ -383,8 +389,8 @@ const crearSesionPulpeo = async (req, res) => {
         });
     } catch (error) {
         if (error.status && !(error instanceof ErrorNegocio)) {
-            console.error("Error de SharePoint:", error);
-            return res.status(502).json({ error: `No se pudo preparar la carga en SharePoint: ${error.message}` });
+            console.error(`Error de ${nombreAlmacenamiento()}:`, error);
+            return res.status(502).json({ error: `No se pudo preparar la carga en ${nombreAlmacenamiento()}: ${error.message}` });
         }
         responderError(res, error, "preparar el pulpeo");
     }
@@ -395,6 +401,7 @@ const crearSesionPulpeo = async (req, res) => {
 // ----------------------------------------------------------------------------
 const confirmarPulpeo = async (req, res) => {
     const { token_carga, item_id } = req.body;
+    const almacen = nombreAlmacenamiento();
 
     let datos;
     try {
@@ -403,6 +410,7 @@ const confirmarPulpeo = async (req, res) => {
         return res.status(400).json({ error: "El comprobante caducó o es inválido. Vuelve a tomar el pulpeo." });
     }
     if (datos.proposito !== PROPOSITO) return res.status(400).json({ error: "Comprobante inválido" });
+    if (!datos.id_carga) return res.status(400).json({ error: "El comprobante es de una versión anterior. Vuelve a tomar el pulpeo." });
     if (Number(datos.id_usuario) !== Number(req.id_usuario)) return res.status(403).json({ error: "Este pulpeo lo inició otro usuario" });
 
     // Confirmar dos veces la misma foto no duplica el pulpeo
@@ -413,14 +421,14 @@ const confirmarPulpeo = async (req, res) => {
     try {
         archivo = await obtenerArchivo(item_id);
     } catch (error) {
-        if (error.status === 404) return res.status(404).json({ error: "SharePoint no encuentra la foto. ¿Terminó de subirse?" });
-        console.error("Error al consultar SharePoint:", error);
-        return res.status(502).json({ error: "No se pudo verificar la foto en SharePoint" });
+        if (error.status === 404) return res.status(404).json({ error: `${almacen} no encuentra la foto. ¿Terminó de subirse?` });
+        console.error(`Error al consultar ${almacen}:`, error);
+        return res.status(502).json({ error: `No se pudo verificar la foto en ${almacen}` });
     }
 
     const descartar = async (motivo, status = 409) => {
         await eliminarArchivo(item_id).catch((e) => console.error("No se pudo borrar la foto rechazada:", e.message));
-        return res.status(status).json({ error: `${motivo}. La foto se eliminó de SharePoint; vuelve a tomar el pulpeo.` });
+        return res.status(status).json({ error: `${motivo}. La foto se eliminó de ${almacen}; vuelve a tomar el pulpeo.` });
     };
 
     // ---- La foto es exactamente la autorizada ----
@@ -458,7 +466,9 @@ const confirmarPulpeo = async (req, res) => {
             id_usuario: req.id_usuario,
             observaciones: datos.observaciones
         });
+
         await m.crearDetallePulpeo(client, pulpeo.id_pulpeo, pulpeo.fecha_hora, datos.temperatura, lotes);
+
         await m.crearEvidencia(client, {
             id_pulpeo: pulpeo.id_pulpeo,
             nombre_archivo: archivo.name,
@@ -467,6 +477,7 @@ const confirmarPulpeo = async (req, res) => {
             tamano_bytes: Number(archivo.size),
             sharepoint_drive_id: idBiblioteca(),
             sharepoint_item_id: archivo.id,
+            token_carga_id: datos.id_carga,
             web_url: archivo.webUrl ?? null,
             descripcion: `Pulpeo ${numero} · tarima ${t.posicion} · ${datos.temperatura} °C`,
             id_usuario: req.id_usuario
@@ -474,6 +485,7 @@ const confirmarPulpeo = async (req, res) => {
 
         // El trigger diferido revisa aquí que el pulpeo tenga su foto
         await client.query("COMMIT");
+
         res.status(201).json({
             mensaje: `Pulpeo ${numero} de la tarima ${t.posicion} (${t.codigo_bloque}): ${datos.temperatura} °C, con evidencia.`,
             id_pulpeo: pulpeo.id_pulpeo
@@ -483,6 +495,7 @@ const confirmarPulpeo = async (req, res) => {
         console.error("Error al confirmar el pulpeo:", error);
         await eliminarArchivo(item_id).catch(() => {});
         if (error.code === "P0001") return res.status(409).json({ error: `${error.message}. Vuelve a tomar el pulpeo.` });
+        if (error.code === "23505") return res.status(409).json({ error: "Ese comprobante de carga ya se usó. Vuelve a tomar el pulpeo." });
         res.status(500).json({ error: "Error al registrar el pulpeo. No se guardó; vuelve a tomarlo." });
     } finally {
         client.release();
