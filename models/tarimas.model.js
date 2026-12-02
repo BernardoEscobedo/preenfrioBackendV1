@@ -7,29 +7,31 @@ import { db } from "../database/connection.database.js";
 // una tarima (bloques_tarimas) que puede llevar uno o más lotes/SKU
 // (bloques_tarimas_detalle) y se pulpea por separado.
 //
-//   · Cada tarima sabe en qué cámara está. El bloque se traslada a
-//     conservación desde el módulo de Movimientos (completo o parcial),
-//     que también mueve el inventario.
+//   · Cada tarima sabe en qué cámara está. El bloque se traslada desde el
+//     módulo de Movimientos (completo o parcial), que también mueve el
+//     inventario.
 //   · En preenfrío las horas cuentan desde fecha_hora_ingreso (alerta de
 //     5 horas); en conservación, desde fecha_hora_traslado.
+//   · CAJA TEMPORAL (tipo 3, abierta): funciona como una cámara más. Hereda
+//     las reglas de su cámara de origen (id_camara_origen): si salió de un
+//     preenfrío, se pulpea cada hora y cuenta las 5 h desde que la tarima
+//     entró al preenfrío.
 //   · El pulpeo de tarima SIEMPRE lleva foto: lo exige un trigger diferido.
 //   · La evidencia lleva su comprobante de carga (token_carga_id): lo exige
 //     fn_validar_evidencia.
 //
 // "AHORA" EN LA ZONA DE OPERACIÓN
 //   Las horas se capturan en hora local. Para comparar contra ellas se usa
-//   (now() AT TIME ZONE zona), no CURRENT_TIMESTAMP: si la BD está en UTC,
-//   CURRENT_TIMESTAMP adelanta 6 horas y todas las tarimas saldrían con la
-//   alerta de 5 horas.
-//
-//   La zona sale de ZONA_HORARIA en el .env. Se lee en cada consulta (no al
-//   importar) para no depender del orden en que se carga dotenv.
+//   (now() AT TIME ZONE zona), no CURRENT_TIMESTAMP.
 // ============================================================================
 
 export const zona = () => process.env.ZONA_HORARIA || "America/Mexico_City";
 
+// Tipo que manda las reglas: la caja temporal toma el de su cámara de origen
+const TIPO_REGLA = `(CASE WHEN c.tipo_camara = 3 THEN COALESCE(co.tipo_camara, 1) ELSE c.tipo_camara END)`;
+
 // Inicio del conteo de horas: traslado en conservación, ingreso en preenfrío
-const INICIO_HORAS = `(CASE WHEN c.tipo_camara = 2 AND t.fecha_hora_traslado IS NOT NULL
+const INICIO_HORAS = `(CASE WHEN ${TIPO_REGLA} = 2 AND t.fecha_hora_traslado IS NOT NULL
                            THEN t.fecha_hora_traslado ELSE t.fecha_hora_ingreso END)`;
 
 // ----------------------------------------------------------------------------
@@ -37,7 +39,11 @@ const INICIO_HORAS = `(CASE WHEN c.tipo_camara = 2 AND t.fecha_hora_traslado IS 
 // ----------------------------------------------------------------------------
 const getCamara = async (ejecutor, id_camara) =>
     (await ejecutor.query(
-        `SELECT id_camara, nombre_camara, tipo_camara, estado FROM camaras WHERE id_camara = $1`,
+        `SELECT c.id_camara, c.nombre_camara, c.tipo_camara, c.estado, c.es_temporal,
+                c.id_camara_origen, co.tipo_camara AS tipo_camara_origen
+         FROM camaras c
+         LEFT JOIN camaras co ON co.id_camara = c.id_camara_origen
+         WHERE c.id_camara = $1`,
         [id_camara]
     )).rows[0];
 
@@ -51,7 +57,8 @@ const getTarimas = async ({ id_camara = null } = {}, camaras = null) => {
             t.id_tarima, t.id_bloque, t.posicion, t.id_camara,
             t.fecha_hora_ingreso, t.fecha_hora_traslado,
             b.codigo_bloque, b.posiciones, b.fecha_hora_armado,
-            c.nombre_camara, c.tipo_camara,
+            c.nombre_camara, c.tipo_camara, c.es_temporal,
+            ${TIPO_REGLA} AS tipo_regla,
             ROUND(EXTRACT(EPOCH FROM (a.ahora - ${INICIO_HORAS})) / 3600, 1) AS horas_en_camara,
             ROUND(EXTRACT(EPOCH FROM (a.ahora - ${INICIO_HORAS})) / 60)      AS minutos_en_camara,
             up.id_pulpeo            AS ultimo_pulpeo,
@@ -66,6 +73,7 @@ const getTarimas = async ({ id_camara = null } = {}, camaras = null) => {
         FROM bloques_tarimas t
         JOIN bloques_fruta b ON b.id_bloque = t.id_bloque
         JOIN camaras c       ON c.id_camara = t.id_camara
+        LEFT JOIN camaras co ON co.id_camara = c.id_camara_origen
         CROSS JOIN (SELECT (now() AT TIME ZONE $3)::timestamp AS ahora) a
         LEFT JOIN LATERAL (
             SELECT p.id_pulpeo, p.fecha_hora, p.temperatura_promedio,
@@ -108,8 +116,7 @@ const getTarimas = async ({ id_camara = null } = {}, camaras = null) => {
     return result.rows;
 };
 
-// Posiciones de esos bloques que están en OTRA cámara (traslado parcial):
-// en la rejilla se muestran ocupadas, no libres.
+// Posiciones de esos bloques que están en OTRA cámara (traslado parcial)
 const getTarimasFuera = async (ids_bloque, id_camara) =>
     (await db.query(
         `SELECT t.id_bloque, t.posicion, c.nombre_camara
@@ -241,6 +248,17 @@ const posicionOcupada = async (ejecutor, id_bloque, posicion) =>
         [id_bloque, posicion]
     )).rowCount > 0;
 
+// Fecha de ingreso de una tarima armada en una caja temporal: la del primer
+// ingreso del lote al preenfrío de origen (así las 5 h no se reinician).
+const ingresoOriginal = async (ejecutor, id_camara_origen, ids) =>
+    (await ejecutor.query(
+        `SELECT MIN(o.fecha_inicio + o.hora_inicio) AS ingreso
+         FROM ocupaciones_camaras o
+         JOIN recepciones r ON r.id_recepcion = o.id_recepcion
+         WHERE o.id_camara = $1 AND r.id_produccion = ANY($2::INT[])`,
+        [id_camara_origen, ids]
+    )).rows[0]?.ingreso ?? null;
+
 const crearTarima = async (ejecutor, { id_bloque, posicion, id_camara, fecha_hora_ingreso, id_usuario, lotes }) => {
     const t = (await ejecutor.query(
         `INSERT INTO bloques_tarimas (id_bloque, posicion, id_camara, fecha_hora_ingreso, id_usuario)
@@ -351,6 +369,7 @@ const tarimasModel = {
     crearBloque,
     getBloque,
     posicionOcupada,
+    ingresoOriginal,
     crearTarima,
     retirarTarima,
     evidenciaPorItem,

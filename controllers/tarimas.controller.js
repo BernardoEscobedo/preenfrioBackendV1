@@ -16,32 +16,31 @@ import { LIMITES } from "../middlewares/evidencias.middleware.js";
 // ============================================================================
 // BLOQUES POR TARIMA Y PULPEOS · operativo+ (retirar = supervisor+)
 // ============================================================================
-// El TRASLADO del bloque a conservación se hace en Movimientos
-// (POST /movimientos/bloque): mueve el inventario y la ubicación de las
-// tarimas en la misma operación.
+// El TRASLADO del bloque se hace en Movimientos (POST /movimientos/bloque):
+// mueve el inventario y la ubicación de las tarimas en la misma operación.
 //
-// SEMÁFORO DE PULPEO (solo preenfrío: se pulpea cada hora)
+// CÁMARAS DONDE SE ARMA Y SE PULPEA
+//   preenfrío (1), conservación (2) y CAJA TEMPORAL abierta (3). La caja
+//   hereda las reglas de su cámara de origen: si la fruta salió de un
+//   preenfrío, se pulpea cada hora y cuenta las 5 h desde que la tarima
+//   entró al preenfrío (no se reinician al pasar a la caja).
+//
+// SEMÁFORO DE PULPEO (reglas de preenfrío: se pulpea cada hora)
 //   al_dia     último pulpeo hace menos de 60 min
 //   toca       entre 60 y 75 min
 //   vencido    más de 75 min, o lleva 60 min dentro sin ningún pulpeo
 //   primero    recién entró (< 60 min) y aún no se pulpea
-//   libre      conservación: sin frecuencia fija
+//   libre      reglas de conservación: sin frecuencia fija
 //
-// ALERTA DE 5 HORAS: la tarima lleva 5 h o más dentro del preenfrío
-// (desde fecha_hora_ingreso).
+// ALERTA DE 5 HORAS: la tarima lleva 5 h o más con reglas de preenfrío.
 //
-// PULPEO CON FOTO OBLIGATORIA (mismo esquema que evidencias)
+// PULPEO CON FOTO OBLIGATORIA
 //   1. POST /tarimas/:id/pulpeo/sesion   lectura + datos de la foto
 //   2. El frontend sube la foto (SharePoint o R2, según ALMACENAMIENTO)
 //   3. POST /tarimas/pulpeo/confirmar    { token_carga, item_id }
-//      → guarda pulpeo + desglose + foto JUNTOS. Un trigger diferido
-//        revierte todo si faltara la foto.
+//      → guarda pulpeo + desglose + foto JUNTOS.
 //
-// COMPROBANTE DE CARGA (token_carga_id)
-//   fn_validar_evidencia exige que cada evidencia traiga el archivo y el id
-//   de su comprobante de carga, y lo registra en evidencias_archivos (cada
-//   comprobante sirve UNA sola vez). El id es un UUID que va dentro del
-//   token_carga firmado.
+// COMPROBANTE DE CARGA (token_carga_id): lo exige fn_validar_evidencia.
 // ============================================================================
 
 const PROPOSITO = "pulpeo_tarima";
@@ -62,8 +61,11 @@ const falla = (mensaje, status) => {
 
 const sinAlcance = (req, id_camara) => Array.isArray(req.camaras) && !req.camaras.includes(Number(id_camara));
 
+/** Tipo que manda las reglas (la caja temporal toma el de su origen). */
+const tipoRegla = (c) => (Number(c.tipo_camara) === 3 ? Number(c.tipo_camara_origen ?? 1) : Number(c.tipo_camara));
+
 const semaforo = (t) => {
-    if (Number(t.tipo_camara) !== 1) return "libre";
+    if (Number(t.tipo_regla ?? t.tipo_camara) !== 1) return "libre";
     const min = t.minutos_desde_pulpeo === null ? null : Number(t.minutos_desde_pulpeo);
     if (min === null) return Number(t.minutos_en_camara) >= MIN_PULPEO ? "vencido" : "primero";
     if (min < MIN_PULPEO) return "al_dia";
@@ -81,11 +83,36 @@ const responderError = (res, error, contexto) => {
     res.status(500).json({ error: `Error al ${contexto}` });
 };
 
+/** La cámara admite bloques: preenfrío, conservación o caja temporal abierta. */
+const validarCamaraBloques = (camara) => {
+    if (!camara) falla("La cámara no existe");
+    if (Number(camara.estado) !== 1) {
+        falla(camara.es_temporal ? `La caja "${camara.nombre_camara}" ya está cerrada` : `"${camara.nombre_camara}" está fuera de servicio`);
+    }
+    const tipo = Number(camara.tipo_camara);
+    if (![1, 2].includes(tipo) && !(tipo === 3 && camara.es_temporal)) {
+        falla("Solo se arman bloques en preenfrío, conservación o una caja temporal abierta");
+    }
+};
+
+/**
+ * Hora de ingreso de las tarimas nuevas. En una caja temporal con reglas de
+ * preenfrío se toma el primer ingreso de esos lotes al preenfrío de origen,
+ * para que las 5 h no se reinicien.
+ */
+const ingresoDe = async (client, camara, tarimas, fecha_hora_ingreso, ahora) => {
+    if (fecha_hora_ingreso) return fecha_hora_ingreso;
+    if (Number(camara.tipo_camara) === 3 && tipoRegla(camara) === 1 && camara.id_camara_origen) {
+        const ids = [...new Set(tarimas.flatMap((t) => t.lotes.map((l) => l.id_produccion)))];
+        const original = await m.ingresoOriginal(client, camara.id_camara_origen, ids);
+        if (original) return original;
+    }
+    return ahora;
+};
+
 // ----------------------------------------------------------------------------
 // GET /api/preenfrio/tarimas?id_camara=1
 // ----------------------------------------------------------------------------
-// Bloques con sus tarimas en esa cámara. posiciones_fuera: las tarimas del
-// mismo bloque que ya están en otra cámara (traslado parcial).
 const getBloques = async (req, res) => {
     try {
         const idCamara = req.query.id_camara ? Number(req.query.id_camara) : null;
@@ -98,7 +125,7 @@ const getBloques = async (req, res) => {
         const bloques = new Map();
         for (const t of tarimas) {
             const estado = semaforo(t);
-            const alerta = Number(t.tipo_camara) === 1 && Number(t.horas_en_camara) >= HORAS_ALERTA;
+            const alerta = Number(t.tipo_regla) === 1 && Number(t.horas_en_camara) >= HORAS_ALERTA;
             const b = bloques.get(t.id_bloque) ?? {
                 id_bloque: t.id_bloque,
                 codigo_bloque: t.codigo_bloque,
@@ -160,7 +187,7 @@ const getHistorial = async (req, res) => {
 };
 
 // ----------------------------------------------------------------------------
-// Validar lotes contra la cámara
+// Validaciones de armado
 // ----------------------------------------------------------------------------
 const validarLotes = async (client, id_camara, tarimas) => {
     const ids = [...new Set(tarimas.flatMap((t) => t.lotes.map((l) => l.id_produccion)))];
@@ -169,14 +196,7 @@ const validarLotes = async (client, id_camara, tarimas) => {
     if (faltan.length) falla(`${faltan.length} lote(s) no están dentro de esa cámara: actualiza la lista`);
 };
 
-// ----------------------------------------------------------------------------
-// Tope de cajas por tarima (sku_pt.cajas_por_tarima)
-// ----------------------------------------------------------------------------
-// 48 regla general · 42 Plantain · 54 Japón · 0 granel (sin tope por SKU).
-// Si la tarima mezcla SKU con topes distintos, manda el MENOR: es el que
-// físicamente limita la estiba.
-// La BD lo vuelve a revisar con trg_tope_cajas_tarima; esto es para dar un
-// mensaje claro antes de que truene.
+// Tope de cajas por tarima (sku_pt.cajas_por_tarima). Si mezcla SKU, manda el menor.
 const validarTopes = async (client, tarimas) => {
     const ids = [...new Set(tarimas.flatMap((t) => t.lotes.map((l) => l.id_produccion)))];
     const topes = new Map((await m.topesLotes(client, ids)).map((r) => [Number(r.id_produccion), r]));
@@ -192,13 +212,7 @@ const validarTopes = async (client, tarimas) => {
     }
 };
 
-// ----------------------------------------------------------------------------
-// Cajas sin bloque por lote (v3)
-// ----------------------------------------------------------------------------
-// Suma las cajas de cada lote en TODAS las posiciones que llegan y las
-// compara contra lo que tiene sin bloque (cajas_disponibles − cajas_en_bloques,
-// el mismo número que muestra la pantalla). Evita meter 144 cajas de un lote
-// que solo tiene 96, aunque cada tarima por separado sea válida.
+// Cajas sin bloque por lote: no se arma más de lo que hay suelto
 const validarDisponible = async (id_camara, tarimas) => {
     const pedidas = new Map();
     for (const t of tarimas) {
@@ -210,7 +224,7 @@ const validarDisponible = async (id_camara, tarimas) => {
     const lotes = new Map((await m.getLotesCamara(id_camara)).map((l) => [Number(l.id_produccion), l]));
     for (const [id, total] of pedidas) {
         const l = lotes.get(id);
-        if (!l) continue; // validarLotes ya avisa si no está en la cámara
+        if (!l) continue;
         const libre = Math.max(Number(l.cajas_disponibles) - Number(l.cajas_en_bloques), 0);
         if (total > libre) {
             falla(`El lote ${l.codigo_lote} (${String(l.codigo_sku).trim()}) tiene ${libre} cj sin bloque y se capturaron ${total}. Actualiza la lista.`);
@@ -228,9 +242,7 @@ const armarBloque = async (req, res) => {
         await client.query("BEGIN");
 
         const camara = await m.getCamara(client, id_camara);
-        if (!camara) falla("La cámara no existe");
-        if (Number(camara.estado) !== 1) falla(`"${camara.nombre_camara}" está fuera de servicio`);
-        if (![1, 2].includes(Number(camara.tipo_camara))) falla("Solo se arman bloques en preenfrío o conservación");
+        validarCamaraBloques(camara);
         if (sinAlcance(req, id_camara)) falla("No tienes acceso a esa cámara", 403);
 
         for (const t of tarimas) {
@@ -245,6 +257,7 @@ const armarBloque = async (req, res) => {
         if (!codigo) codigo = await m.siguienteCodigo(client);
 
         const ahora = await m.ahoraLocal(client);
+        const ingreso = await ingresoDe(client, camara, tarimas, fecha_hora_ingreso, ahora);
         const bloque = await m.crearBloque(client, {
             codigo_bloque: codigo,
             id_camara,
@@ -257,7 +270,7 @@ const armarBloque = async (req, res) => {
                 id_bloque: bloque.id_bloque,
                 posicion: t.posicion,
                 id_camara,
-                fecha_hora_ingreso: fecha_hora_ingreso ?? ahora,
+                fecha_hora_ingreso: ingreso,
                 id_usuario: req.id_usuario,
                 lotes: t.lotes
             });
@@ -277,7 +290,6 @@ const armarBloque = async (req, res) => {
 };
 
 // POST /api/preenfrio/tarimas/bloques/:id/tarimas  — completar posiciones
-// Las tarimas nuevas entran a la cámara donde está el bloque.
 const agregarTarimas = async (req, res) => {
     const { fecha_hora_ingreso, tarimas } = req.body;
     const client = await db.connect();
@@ -289,6 +301,9 @@ const agregarTarimas = async (req, res) => {
         if (!bloque.posiciones) falla("Ese bloque es del registro anterior (sin tarimas): arma uno nuevo");
         if (sinAlcance(req, bloque.id_camara)) falla("No tienes acceso a la cámara del bloque", 403);
 
+        const camara = await m.getCamara(client, bloque.id_camara);
+        validarCamaraBloques(camara);
+
         for (const t of tarimas) {
             if (t.posicion > bloque.posiciones) falla(`El bloque es de ${bloque.posiciones} tarimas: no existe la posición ${t.posicion}`);
             if (await m.posicionOcupada(client, bloque.id_bloque, t.posicion)) falla(`La posición ${t.posicion} ya tiene tarima`);
@@ -298,12 +313,13 @@ const agregarTarimas = async (req, res) => {
         await validarDisponible(bloque.id_camara, tarimas);
 
         const ahora = await m.ahoraLocal(client);
+        const ingreso = await ingresoDe(client, camara, tarimas, fecha_hora_ingreso, ahora);
         for (const t of tarimas) {
             await m.crearTarima(client, {
                 id_bloque: bloque.id_bloque,
                 posicion: t.posicion,
                 id_camara: bloque.id_camara,
-                fecha_hora_ingreso: fecha_hora_ingreso ?? ahora,
+                fecha_hora_ingreso: ingreso,
                 id_usuario: req.id_usuario,
                 lotes: t.lotes
             });
@@ -364,7 +380,6 @@ const crearSesionPulpeo = async (req, res) => {
         const token_carga = jwt.sign(
             {
                 proposito: PROPOSITO,
-                // Comprobante de carga: lo exige fn_validar_evidencia
                 id_carga: crypto.randomUUID(),
                 id_tarima: t.id_tarima,
                 temperatura,
@@ -413,7 +428,6 @@ const confirmarPulpeo = async (req, res) => {
     if (!datos.id_carga) return res.status(400).json({ error: "El comprobante es de una versión anterior. Vuelve a tomar el pulpeo." });
     if (Number(datos.id_usuario) !== Number(req.id_usuario)) return res.status(403).json({ error: "Este pulpeo lo inició otro usuario" });
 
-    // Confirmar dos veces la misma foto no duplica el pulpeo
     const previo = await m.evidenciaPorItem(db, item_id);
     if (previo) return res.status(200).json({ mensaje: "Ese pulpeo ya estaba registrado", id_pulpeo: previo.id_pulpeo });
 
@@ -431,7 +445,6 @@ const confirmarPulpeo = async (req, res) => {
         return res.status(status).json({ error: `${motivo}. La foto se eliminó de ${almacen}; vuelve a tomar el pulpeo.` });
     };
 
-    // ---- La foto es exactamente la autorizada ----
     const rutaPadre = decodeURIComponent(archivo.parentReference?.path ?? "");
     const mimeReal = String(archivo.file?.mimeType ?? "").toLowerCase();
     if (archivo.name !== datos.nombre_archivo) return descartar("El nombre de la foto no coincide");
@@ -483,7 +496,6 @@ const confirmarPulpeo = async (req, res) => {
             id_usuario: req.id_usuario
         });
 
-        // El trigger diferido revisa aquí que el pulpeo tenga su foto
         await client.query("COMMIT");
 
         res.status(201).json({

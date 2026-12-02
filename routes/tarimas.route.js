@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { tarimasController as c } from "../controllers/tarimas.controller.js";
+import { tarimasCamarasController } from "../controllers/tarimasCamaras.controller.js";
 import {
     validarArmado,
     validarAgregarTarimas,
@@ -18,6 +19,8 @@ const router = Router();
 //   pulpeos.armar_bloque  armar, completar posiciones y retirar tarima
 //   pulpeos.pulpear       pulpeo por tarima (sesión de foto y confirmación)
 // ============================================================================
+//   GET   /camaras                         pestañas: preenfríos, conservaciones
+//                                          y cajas temporales abiertas
 //   GET   /?id_camara=1                    bloques con sus tarimas y semáforo
 //   GET   /lotes?id_camara=1               lotes dentro de la cámara (armar)
 //   POST  /bloques                         armar bloque (10 o 12 posiciones)
@@ -27,7 +30,7 @@ const router = Router();
 //   POST  /:id/pulpeo/sesion               pulpeo · paso 1 (foto obligatoria)
 //   POST  /pulpeo/confirmar                pulpeo · paso 3
 //
-// El traslado del bloque a conservación está en POST /movimientos/bloque.
+// El traslado del bloque está en POST /movimientos/bloque.
 // Cancelar un pulpeo sigue en DELETE /pulpeos/:id.
 // ============================================================================
 
@@ -36,6 +39,7 @@ const ver = con("pulpeos.ver");
 const armar = con("pulpeos.armar_bloque");
 const pulpear = con("pulpeos.pulpear");
 
+router.get("/camaras", ...ver, tarimasCamarasController.getCamaras);
 router.get("/", ...ver, c.getBloques);
 router.get("/lotes", ...armar, c.getLotes);
 router.post("/bloques", ...armar, validarArmado, c.armarBloque);

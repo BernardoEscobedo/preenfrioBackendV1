@@ -1,6 +1,8 @@
 import movimientosModel from "../models/movimientos.model.js";
 import ocupacionesModel from "../models/ocupaciones.model.js";
 import camarasModel from "../models/camaras.model.js";
+import temporalesModel from "../models/temporales.model.js";
+import { db } from "../database/connection.database.js";
 
 // ============================================================================
 // MOVIMIENTOS DE INVENTARIO
@@ -26,6 +28,12 @@ import camarasModel from "../models/camaras.model.js";
 //
 //   POST /:id/revertir es la operación normal (supervisor) y DELETE queda
 //   reservado a admin, para filas que nunca debieron existir.
+//
+// CAJAS TEMPORALES (v4)
+//   Una caja temporal abierta funciona como una cámara más: es origen
+//   (trasladables incluye tipo 3) y puede mandar a CUALQUIER cámara operando
+//   (preenfrío, conservación u otra caja). Si la caja queda vacía, se cierra.
+//   Destino válido: activo y sin mantenimiento (fn_camara_bloqueada).
 //
 // BLOQUES
 //   La fruta armada en bloques se traslada con POST /movimientos/bloque
@@ -296,9 +304,12 @@ const createMovimiento = async (req, res) => {
             });
         }
 
-        if (Number(destino.tipo_camara) !== 2) {
+        if (![1, 2, 3].includes(Number(destino.tipo_camara))) {
+            return res.status(409).json({ error: `"${destino.nombre_camara}" no puede recibir fruta` });
+        }
+        if (await movimientosModel.camaraBloqueada(id_camara_destino)) {
             return res.status(409).json({
-                error: `"${destino.nombre_camara}" no es de conservación. Este módulo solo traslada de preenfrío a conservación.`
+                error: `"${destino.nombre_camara}" está fuera de servicio por mantenimiento: elige otra cámara.`
             });
         }
 
@@ -351,6 +362,14 @@ const createMovimiento = async (req, res) => {
             id_ocupacion_origen
         );
 
+        // ---- Caja temporal vacía: se cierra ----
+        let avisoCaja = null;
+        const camaraOrigen = await camarasModel.getCamaraById(origen.id_camara);
+        if (camaraOrigen?.es_temporal && Number(camaraOrigen.estado) === 1 && (await temporalesModel.estaVacia(db, origen.id_camara))) {
+            const cerrada = await temporalesModel.cerrar(db, origen.id_camara);
+            if (cerrada) avisoCaja = `La caja "${cerrada.nombre_camara}" quedó vacía y se cerró.`;
+        }
+
         res.status(201).json({
             mensaje: "Traslado registrado correctamente",
             resultado: `Se movieron ${cantidad_tarimas} tarimas de "${origen.nombre_camara}" a "${destino.nombre_camara}".`,
@@ -362,7 +381,7 @@ const createMovimiento = async (req, res) => {
                 tarimas_restantes: origenDespues?.cantidad_tarimas ?? 0,
                 cerrada: origenDespues?.estado === 0
             },
-            avisos: [avisoCapacidad, avisoTemperatura].filter(Boolean)
+            avisos: [avisoCapacidad, avisoTemperatura, avisoCaja].filter(Boolean)
         });
     } catch (error) {
         console.error("Error al crear el movimiento:", error);

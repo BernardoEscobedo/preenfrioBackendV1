@@ -100,7 +100,8 @@ const getMovimientoById = async (id_movimiento) => {
 // ----------------------------------------------------------------------------
 // Qué se puede trasladar
 // ----------------------------------------------------------------------------
-// Fruta dentro de cámaras de preenfrío, candidata a pasar a conservación.
+// Fruta dentro de cámaras de preenfrío y de CAJAS TEMPORALES abiertas,
+// candidata a moverse a otra cámara operando.
 // Viene ordenada por criticidad (v2.3): lo que está más cerca de incumplir
 // su cita conviene sacarlo primero para liberar espacio.
 const getTrasladables = async ({ id_camara = null } = {}, camaras = null) => {
@@ -128,7 +129,7 @@ const getTrasladables = async ({ id_camara = null } = {}, camaras = null) => {
                   AND t.estado = 1 AND b.estado = 1
             ), 0)::INT AS cajas_en_bloques
         FROM vw_inventario_disponible v
-        WHERE v.tipo_camara = 1
+        WHERE v.tipo_camara IN (1, 3)
           AND ($1::INT IS NULL OR v.id_camara = $1)
           AND ($2::INT[] IS NULL OR v.id_camara = ANY($2))
         ORDER BY v.nivel_criticidad, v.fecha_empaque NULLS LAST
@@ -402,7 +403,12 @@ const getBloquesConLote = async (id_produccion, id_camara) => {
     return result.rows.map((r) => r.codigo_bloque);
 };
 
+// ¿La cámara está fuera de servicio (mantenimiento activo)?
+const camaraBloqueada = async (id_camara) =>
+    Boolean((await db.query(`SELECT public.fn_camara_bloqueada($1) AS b`, [id_camara])).rows[0]?.b);
+
 const movimientosModel = {
+    camaraBloqueada,
     getBloquesConLote,
     getMovimientos,
     getMovimientoById,
