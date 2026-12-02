@@ -1,5 +1,6 @@
 import { db } from "../database/connection.database.js";
 import m, { PREFIJO_OBSERVACION } from "../models/movimientoBloque.model.js";
+import temporalesModel from "../models/temporales.model.js";
 
 // ============================================================================
 // POST /api/preenfrio/movimientos/bloque · supervisor+
@@ -18,6 +19,11 @@ import m, { PREFIJO_OBSERVACION } from "../models/movimientoBloque.model.js";
 //   Una tarima con varios lotes cuenta como 1 tarima para el lote que más
 //   cajas lleva; los demás lotes viajan solo con sus cajas. Así el total de
 //   tarimas movidas coincide con las tarimas físicas.
+//
+// CAJAS TEMPORALES (v2)
+//   Origen: preenfrío o CAJA TEMPORAL abierta. Destino: cualquier cámara
+//   operando (preenfrío, conservación u otra caja) que no sea el origen ni
+//   esté en mantenimiento. Si la caja queda vacía, se cierra.
 //
 // Si el inventario del preenfrío no alcanza para lo que dicen las tarimas
 // (por ejemplo, ya se despachó parte), no se mueve nada y se dice qué lote.
@@ -60,13 +66,18 @@ const trasladarBloque = async (req, res) => {
 
         // ---- Cámaras ----
         const origen = await m.getCamara(client, idOrigen);
-        if (Number(origen.tipo_camara) !== 1) falla(`Las tarimas ya están en "${origen.nombre_camara}", que no es preenfrío`);
+        if (![1, 3].includes(Number(origen.tipo_camara))) {
+            falla(`Las tarimas ya están en "${origen.nombre_camara}": solo se trasladan desde un preenfrío o una caja temporal`);
+        }
         if (sinAlcance(req, idOrigen)) falla(`No tienes acceso a "${origen.nombre_camara}"`, 403);
 
         const destino = await m.getCamara(client, id_camara_destino);
         if (!destino) falla("La cámara destino no existe");
         if (Number(destino.estado) !== 1) falla(`"${destino.nombre_camara}" está fuera de servicio`);
-        if (Number(destino.tipo_camara) !== 2) falla(`"${destino.nombre_camara}" no es de conservación`);
+        if (![1, 2, 3].includes(Number(destino.tipo_camara))) falla(`"${destino.nombre_camara}" no puede recibir fruta`);
+        if (Number(destino.id_camara ?? id_camara_destino) === Number(idOrigen)) falla("El origen y el destino son la misma cámara");
+        const bloqueada = (await client.query(`SELECT public.fn_camara_bloqueada($1) AS b`, [id_camara_destino])).rows[0]?.b;
+        if (bloqueada) falla(`"${destino.nombre_camara}" está fuera de servicio por mantenimiento: elige otra cámara`);
         if (sinAlcance(req, id_camara_destino)) falla(`No tienes acceso a "${destino.nombre_camara}"`, 403);
 
         // ---- Qué se mueve, por lote ----
@@ -132,13 +143,20 @@ const trasladarBloque = async (req, res) => {
         const quedan = activas.filter((t) => Number(t.id_camara) === idOrigen).length - elegidas.length;
         if (quedan <= 0) await m.setCamaraBloque(client, id_bloque, id_camara_destino);
 
+        // ---- Caja temporal vacía: se cierra ----
+        let avisoCaja = null;
+        if (Number(origen.tipo_camara) === 3 && (await temporalesModel.estaVacia(client, idOrigen))) {
+            const cerrada = await temporalesModel.cerrar(client, idOrigen);
+            if (cerrada) avisoCaja = `La caja "${cerrada.nombre_camara}" quedó vacía y se cerró.`;
+        }
+
         await client.query("COMMIT");
 
         const cajas = [...porLote.values()].reduce((s, l) => s + l.cajas, 0);
         res.status(201).json({
             mensaje: `Bloque ${bloque.codigo_bloque}: ${elegidas.length} tarima(s) y ${cajas} cajas pasaron de "${origen.nombre_camara}" a "${destino.nombre_camara}"`,
             movimientos,
-            avisos: quedan > 0 ? [`${quedan} tarima(s) del bloque se quedan en "${origen.nombre_camara}".`] : []
+            avisos: [quedan > 0 ? `${quedan} tarima(s) del bloque se quedan en "${origen.nombre_camara}".` : null, avisoCaja].filter(Boolean)
         });
     } catch (error) {
         await client.query("ROLLBACK");
