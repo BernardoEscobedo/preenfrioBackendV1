@@ -125,15 +125,43 @@ app.use(API, middlewareActivarProgramados);
 app.use(`${API}/temporales`, temporalesRouter);
 app.use(`${API}/packing`, packingRouter);
 app.use(`${API}/zonas`, zonasRouter);
-app.use(`${API}/fletes-planeados`, fletesPlaneadosRouter);
-app.use(`${API}/tarifas`, tarifasRouter);
-app.use(`${API}/motivos-desviacion`, motivosRouter);
-app.use(`${API}/costos-transporte`, costosTransporteRouter);
 app.use(`${API}/permisos`, permisosRouter);
 app.use(`${API}/evidencias-r2`, evidenciasR2Router);
 app.use(`${API}/evidencias`, evidenciasRouter);
 app.use(`${API}/bajas`, bajasRouter);
 app.use(`${API}/despacho-evidencias`, despachoEvidenciasRouter);
+
+
+// ==========================================
+// MODULO DE COSTOS LOGISTICOS
+// ==========================================
+
+const costosLogisticosHabilitados =
+    process.env.ENABLE_COSTOS_LOGISTICOS === "true";
+
+if (costosLogisticosHabilitados) {
+
+    app.use(`${API}/fletes-planeados`, fletesPlaneadosRouter);
+
+    app.use(`${API}/tarifas`, tarifasRouter);
+
+    app.use(`${API}/motivos-desviacion`, motivosRouter);
+
+    app.use(`${API}/costos-transporte`, costosTransporteRouter);
+
+}
+
+// ==========================================
+// ESTADO DEL MODULO
+// ==========================================
+
+console.log(
+    `Costos Logísticos: ${
+        costosLogisticosHabilitados
+            ? "HABILITADO"
+            : "DESHABILITADO"
+    }`
+);
 
 app.get(`${API}/health`, (req, res) => {
     res.status(200).json({
