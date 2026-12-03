@@ -98,7 +98,23 @@ app.use(express.urlencoded({ extended: true, limit: "10mb" }));
 // ============================================================================
 const API = "/api/preenfrio";
 
+// Health y autenticación no dependen del activador de mantenimientos.
+app.get(`${API}/health`, (req, res) => {
+    res.status(200).json({
+        estado: "ok",
+        servicio: "Preenfrío API",
+        version: "3.0",
+        almacenamiento: nombreAlmacenamiento(),
+        almacenamiento_configurado: sharepointConfigurado(),
+        hora: new Date().toISOString()
+    });
+});
+
 app.use(`${API}/auth`, authRouter);
+
+// Activar mantenimientos vencidos antes de las rutas operativas.
+app.use(API, middlewareActivarProgramados);
+
 app.use(`${API}/empleados`, empleadosRouter);
 app.use(`${API}/usuarios`, usuariosRouter);
 app.use(`${API}/camaras`, camarasRouter);
@@ -121,7 +137,6 @@ app.use(`${API}/pulpeos`, pulpeosRouter);
 app.use(`${API}/mantenimientos`, mantenimientosRouter);
 app.use(`${API}/produccion-importacion`, produccionImportacionRouter);
 app.use(`${API}/tarimas`, tarimasRouter);
-app.use(API, middlewareActivarProgramados);
 app.use(`${API}/temporales`, temporalesRouter);
 app.use(`${API}/packing`, packingRouter);
 app.use(`${API}/zonas`, zonasRouter);
@@ -163,16 +178,6 @@ console.log(
     }`
 );
 
-app.get(`${API}/health`, (req, res) => {
-    res.status(200).json({
-        estado: "ok",
-        servicio: "Preenfrío API",
-        version: "3.0",
-        almacenamiento: nombreAlmacenamiento(),
-        almacenamiento_configurado: sharepointConfigurado(),
-        hora: new Date().toISOString()
-    });
-});
 
 // ============================================================================
 // MANEJO DE ERRORES

@@ -36,6 +36,19 @@ import { activarMantenimientosProgramados } from "../utils/mantenimientosProgram
 
 const zona = () => process.env.ZONA_HORARIA || "America/Mexico_City";
 
+// La escritura ya se confirmó en PostgreSQL. Si falla la activación
+// posterior, informar sin devolver un falso error de guardado.
+const activarTrasGuardar = async () => {
+    try {
+        await activarMantenimientosProgramados(true, { estricto: true });
+        return true;
+    } catch {
+        return false;
+    }
+};
+
+const AVISO_ACTIVACION = "El cambio se guardó, pero no se pudo verificar la activación de los mantenimientos programados. Revisa el tablero antes de operar.";
+
 /** Fecha actual en la zona de operación, como 'AAAA-MM-DD'. */
 const hoyLocal = () => new Date().toLocaleDateString("sv-SE", { timeZone: zona() });
 
@@ -136,7 +149,7 @@ const getMantenimientoById = async (req, res) => {
 // temporales se consultan aparte en /temporales.
 const getTablero = async (req, res) => {
     try {
-        await activarMantenimientosProgramados(true);
+        await activarMantenimientosProgramados(true, { estricto: true });
         const camaras = (await mantenimientosModel.getTablero(req.camaras)).filter(
             (c) => Number(c.tipo_camara) !== 3
         );
@@ -268,13 +281,14 @@ const createMantenimiento = async (req, res) => {
             id_usuario: req.id_usuario ?? null
         });
 
-        if (Number(estado) === 1) await activarMantenimientosProgramados(true);
+        const activacionVerificada = Number(estado) !== 1 || await activarTrasGuardar();
 
         const completo = await mantenimientosModel.getMantenimientoById(nuevo.id_mantenimiento);
         const bloqueo = Number(completo.estado) === 2;
 
         const avisos = [];
         if (bloqueo) avisos.push(...avisosDeContenido(camara.nombre_camara, contenido));
+        else if (!activacionVerificada) avisos.push(AVISO_ACTIVACION);
         else if (activo) {
             avisos.push(
                 "La cámara ya tiene otro mantenimiento en proceso: este preventivo se iniciará cuando aquel se finalice y llegue su hora."
@@ -326,10 +340,14 @@ const updateMantenimiento = async (req, res) => {
         }
 
         await mantenimientosModel.updateMantenimiento(id, req.body);
-        if (Number(existente.estado) === 1) await activarMantenimientosProgramados(true);
+        const activacionVerificada = Number(existente.estado) !== 1 || await activarTrasGuardar();
         const completo = await mantenimientosModel.getMantenimientoById(id);
 
-        res.status(200).json({ mensaje: "Mantenimiento actualizado", mantenimiento: completo });
+        res.status(200).json({
+            mensaje: "Mantenimiento actualizado",
+            mantenimiento: completo,
+            avisos: activacionVerificada ? [] : [AVISO_ACTIVACION]
+        });
     } catch (error) {
         console.error("Error al actualizar el mantenimiento:", error);
         if (responderErrorBD(res, error)) return;
@@ -446,12 +464,12 @@ const finalizarMantenimiento = async (req, res) => {
                 "⚠️ La ocupación de bloqueo sigue activa. Revisa /mantenimientos/bloqueos-huerfanos y libérala manualmente."
             );
         }
-        avisos.push("Si hay fruta en una caja temporal de esta cámara, reingrésala desde Mantenimientos › Cajas temporales.");
+        avisos.push("Si hay fruta en una caja temporal, reingrésala desde Mantenimientos › Cajas temporales cuando la cámara esté disponible.");
 
-        await activarMantenimientosProgramados(true);
+        if (!(await activarTrasGuardar())) avisos.push(AVISO_ACTIVACION);
 
         res.status(200).json({
-            mensaje: `"${completo.nombre_camara}" vuelve a operar tras ${completo.horas_paro} horas fuera de servicio.`,
+            mensaje: `Mantenimiento de "${completo.nombre_camara}" finalizado tras ${completo.horas_paro} horas de paro.`,
             mantenimiento: completo,
             avisos
         });
