@@ -1,7 +1,8 @@
 import "dotenv/config";
 import express from "express";
 import cors from "cors";
-import "./database/connection.database.js";
+import helmet from "helmet";
+import { db } from "./database/connection.database.js";
 import { sharepointConfigurado, nombreAlmacenamiento, usaR2 } from "./utils/sharepoint.js";
 import authRouter from "./routes/auth.route.js";
 import empleadosRouter from "./routes/empleados.route.js";
@@ -50,6 +51,15 @@ if (!process.env.JWT_SECRET) {
     process.exit(1);
 }
 
+const esProduccion = process.env.NODE_ENV === "production";
+if (Buffer.byteLength(process.env.JWT_SECRET, "utf8") < 32) {
+    if (esProduccion) {
+        console.error("❌ JWT_SECRET debe tener al menos 32 bytes en producción. Usa un secreto aleatorio.");
+        process.exit(1);
+    }
+    console.warn("⚠️ JWT_SECRET corto: reemplázalo por un secreto aleatorio antes de producción.");
+}
+
 // El almacenamiento de evidencias es opcional para arrancar: sin él todo
 // funciona menos las evidencias, que responden 503 con un mensaje claro.
 //   ALMACENAMIENTO=r2          → R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET
@@ -63,11 +73,29 @@ if (!sharepointConfigurado()) {
 }
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT || 3000);
+if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
+    throw new Error("PORT debe ser un entero entre 1 y 65535.");
+}
+
+// Solo confiar en proxies cuya topología se haya verificado.
+// Local/directo: 0. En hosting, configurar el número real de saltos confiables.
+const saltosProxy = Number(process.env.TRUST_PROXY_HOPS ?? "0");
+if (!Number.isSafeInteger(saltosProxy) || saltosProxy < 0) {
+    throw new Error("TRUST_PROXY_HOPS debe ser un entero no negativo.");
+}
+app.set("trust proxy", saltosProxy === 0 ? false : saltosProxy);
 
 // ============================================================================
 // MIDDLEWARES GLOBALES
 // ============================================================================
+
+// API consumida desde otro origen; también devuelve recursos de evidencias.
+// CORP cross-origin evita bloquear esos recursos; CORS y los guards siguen vigentes.
+app.use(helmet({
+    crossOriginResourcePolicy: { policy: "cross-origin" },
+    strictTransportSecurity: esProduccion ? undefined : false
+}));
 
 // CORS: varios orígenes separados por coma en el .env, SIN comillas.
 //   CORS_ORIGIN=http://localhost:5173,http://192.168.1.50:5173
@@ -75,6 +103,19 @@ const origenesPermitidos = (process.env.CORS_ORIGIN || "http://localhost:5173")
     .split(",")
     .map((o) => o.trim())
     .filter(Boolean);
+
+if (esProduccion && !process.env.CORS_ORIGIN?.trim()) {
+    throw new Error("Define CORS_ORIGIN con el origen HTTPS del frontend en producción.");
+}
+for (const origen of origenesPermitidos) {
+    let url;
+    try { url = new URL(origen); } catch { throw new Error("CORS_ORIGIN contiene un origen inválido."); }
+    if (url.origin !== origen || !["http:", "https:"].includes(url.protocol) ||
+        (esProduccion && url.protocol !== "https:")) {
+        throw new Error("CORS_ORIGIN debe contener orígenes exactos, sin rutas ni barra final; HTTPS en producción.");
+    }
+}
+if (!origenesPermitidos.length) throw new Error("CORS_ORIGIN no contiene orígenes válidos.");
 
 app.use(
     cors({
@@ -108,6 +149,18 @@ app.get(`${API}/health`, (req, res) => {
         almacenamiento_configurado: sharepointConfigurado(),
         hora: new Date().toISOString()
     });
+});
+
+// /health comprueba el proceso; /ready comprueba disponibilidad de la BD.
+app.get(`${API}/ready`, async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    try {
+        await db.query({ text: "SELECT 1", query_timeout: 5000 });
+        return res.status(200).json({ estado: "ok", database: "conectada" });
+    } catch (error) {
+        console.error("[ready] PostgreSQL no disponible:", error.code ?? error.message);
+        return res.status(503).json({ estado: "no disponible", database: "no disponible" });
+    }
 });
 
 app.use(`${API}/auth`, authRouter);
@@ -189,6 +242,7 @@ app.use((req, res) => {
 });
 
 app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
     if (err.type === "entity.parse.failed") {
         return res.status(400).json({
             error: "El cuerpo de la petición no es un JSON válido"
@@ -212,11 +266,42 @@ app.use((err, req, res, next) => {
 // ============================================================================
 // ARRANQUE
 // ============================================================================
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
     console.log(`🚀 Servidor corriendo en puerto ${PORT}`);
     console.log(`   API:  http://localhost:${PORT}${API}`);
     console.log(`   CORS: ${origenesPermitidos.join(", ")}`);
     console.log(`   Evidencias: ${nombreAlmacenamiento()} · ${sharepointConfigurado() ? "configurado" : "NO configurado"}`);
 });
 
-iniciarActivadorProgramados();
+const intervaloMantenimientos = iniciarActivadorProgramados();
+
+// Cierre ordenado: dejar de recibir solicitudes, terminar las que están
+// en curso y cerrar el pool. El límite evita un proceso detenido indefinidamente.
+let cerrando = false;
+const cerrarServidor = async (senal) => {
+    if (cerrando) return;
+    cerrando = true;
+    console.log(`[servidor] ${senal}: iniciando cierre ordenado`);
+    if (intervaloMantenimientos != null) clearInterval(intervaloMantenimientos);
+    const limite = setTimeout(() => {
+        console.error("[servidor] Se agotó el tiempo de cierre ordenado.");
+        server.closeAllConnections?.();
+        process.exit(1);
+    }, 25000);
+    limite.unref?.();
+    try {
+        await new Promise((resolve, reject) => {
+            server.close((error) => error ? reject(error) : resolve());
+            server.closeIdleConnections?.();
+        });
+        await db.end();
+        clearTimeout(limite);
+        process.exit(0);
+    } catch (error) {
+        clearTimeout(limite);
+        console.error("[servidor] Error durante el cierre:", error.message);
+        process.exit(1);
+    }
+};
+process.once("SIGTERM", () => void cerrarServidor("SIGTERM"));
+process.once("SIGINT", () => void cerrarServidor("SIGINT"));

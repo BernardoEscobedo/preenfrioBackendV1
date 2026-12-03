@@ -74,7 +74,12 @@ export const verifyToken = async (req, res, next) => {
         if (!header || !header.startsWith("Bearer ")) {
             return res.status(401).json({ error: "No se envió el token de sesión" });
         }
-        payload = jwt.verify(header.split(" ")[1], process.env.JWT_SECRET);
+        payload = jwt.verify(header.split(" ")[1], process.env.JWT_SECRET, {
+            algorithms: ["HS256"]
+        });
+        if (!payload || typeof payload !== "object" || !Number.isFinite(payload.exp)) {
+            return res.status(401).json({ error: "Token inválido" });
+        }
     } catch (error) {
         if (error.name === "TokenExpiredError") {
             return res.status(401).json({ error: "Tu sesión expiró, vuelve a iniciar sesión", expirado: true });
@@ -82,8 +87,10 @@ export const verifyToken = async (req, res, next) => {
         return res.status(401).json({ error: "Token inválido" });
     }
 
-    const idUsuario = payload.id_usuario ?? payload.id ?? null;
-    if (!idUsuario) {
+    const idCrudo = payload.id_usuario ?? payload.id ?? null;
+    const idUsuario = typeof idCrudo === "number" || (typeof idCrudo === "string" && /^\d+$/.test(idCrudo))
+        ? Number(idCrudo) : NaN;
+    if (!Number.isSafeInteger(idUsuario) || idUsuario < 1 || idUsuario > 2147483647) {
         return res.status(401).json({ error: "El token no contiene los datos de sesión esperados" });
     }
 
@@ -175,5 +182,5 @@ export const firmarToken = (usuario) =>
     jwt.sign(
         { id_usuario: usuario.id_usuario, usuario: usuario.usuario, id_role: usuario.id_role },
         process.env.JWT_SECRET,
-        { expiresIn: "12h" }
+        { algorithm: "HS256", expiresIn: "12h" }
     );

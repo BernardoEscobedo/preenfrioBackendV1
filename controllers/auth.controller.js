@@ -11,12 +11,20 @@ import { firmarToken } from "../middlewares/jwt.middleware.js";
 //   existen, y no le aporta nada al usuario legítimo.
 // ============================================================================
 
+// Hash ficticio calculado una vez: reduce la diferencia de tiempo entre
+// una cuenta inexistente y una contraseña incorrecta.
+const HASH_FICTICIO = bcrypt.hashSync("cuenta-ficticia-no-utilizable", 10);
+const MIN_PASSWORD = 15;
+const MAX_BYTES_BCRYPT = 72;
+const passwordEntradaValida = (valor) =>
+    typeof valor === "string" && valor.length > 0 && Buffer.byteLength(valor, "utf8") <= 4096;
+
 // POST /api/preenfrio/auth/login
 const login = async (req, res) => {
     try {
-        const { usuario, password } = req.body;
+        const { usuario, password } = req.body ?? {};
 
-        if (!usuario || !password) {
+        if (typeof usuario !== "string" || !usuario.trim() || usuario.trim().length > 60 || !passwordEntradaValida(password)) {
             return res.status(400).json({
                 error: "Usuario y contraseña son obligatorios"
             });
@@ -24,15 +32,9 @@ const login = async (req, res) => {
 
         const encontrado = await authModel.buscarPorUsuario(usuario.trim());
 
-        // Mismo mensaje en ambos casos, a propósito
-        if (!encontrado) {
-            return res.status(401).json({
-                error: "Usuario o contraseña incorrectos"
-            });
-        }
-
-        const coincide = await bcrypt.compare(password, encontrado.password_hash);
-        if (!coincide) {
+        // Mismo mensaje y comparación bcrypt también para una cuenta inexistente.
+        const coincide = await bcrypt.compare(password, encontrado?.password_hash ?? HASH_FICTICIO);
+        if (!encontrado || !coincide) {
             return res.status(401).json({
                 error: "Usuario o contraseña incorrectos"
             });
@@ -101,16 +103,23 @@ const getMisCamaras = async (req, res) => {
 // el módulo de Usuarios (solo admin).
 const cambiarPassword = async (req, res) => {
     try {
-        const { password_actual, password_nueva } = req.body;
+        const { password_actual, password_nueva } = req.body ?? {};
 
-        if (!password_actual || !password_nueva) {
+        if (!passwordEntradaValida(password_actual) || !passwordEntradaValida(password_nueva)) {
             return res.status(400).json({
                 error: "Debes indicar la contraseña actual y la nueva"
             });
         }
-        if (String(password_nueva).length < 6) {
+        if ([...password_nueva].length < MIN_PASSWORD) {
             return res.status(400).json({
-                error: "La contraseña nueva debe tener al menos 6 caracteres"
+                error: `La contraseña nueva debe tener al menos ${MIN_PASSWORD} caracteres`
+            });
+        }
+        // bcrypt ignora los bytes posteriores a los primeros 72; no permitir
+        // contraseñas nuevas que se trunquen silenciosamente.
+        if (Buffer.byteLength(password_nueva, "utf8") > MAX_BYTES_BCRYPT) {
+            return res.status(400).json({
+                error: "La contraseña nueva no debe exceder 72 bytes en UTF-8"
             });
         }
 
