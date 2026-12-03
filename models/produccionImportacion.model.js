@@ -22,22 +22,34 @@ import { zonasActuales } from "../utils/contextoZona.js";
 // Se cargan completos una vez por petición: así evaluar 2,000 renglones no
 // dispara 2,000 consultas.
 const getCatalogos = async (ejecutor = db) => {
-    const [productores, fincas, skus, cedis, equivalencias] = await Promise.all([
-        ejecutor.query(
+    // Diferir las consultas: el pool admite paralelismo, un cliente de
+    // transacción debe ejecutar una consulta a la vez.
+    const consultas = [
+        () => ejecutor.query(
             `SELECT id_productor, UPPER(TRIM(codigo_productor)) AS codigo_productor, nombre, estado
              FROM productores`
         ),
-        ejecutor.query(
+        () => ejecutor.query(
             `SELECT id_finca, UPPER(TRIM(codigo_finca)) AS codigo_finca, nombre, zona, id_productor, estado
              FROM fincas`
         ),
-        ejecutor.query(
+        () => ejecutor.query(
             `SELECT id_sku, UPPER(TRIM(codigo_sku)) AS codigo_sku, calidad, turno, estado
              FROM sku_pt`
         ),
-        ejecutor.query(`SELECT id_cc, cliente, cedis, acronimo, estado FROM cedis_cliente`),
-        ejecutor.query(`SELECT clave, id_cc FROM cedis_equivalencias`)
-    ]);
+        () => ejecutor.query(`SELECT id_cc, cliente, cedis, acronimo, estado FROM cedis_cliente`),
+        () => ejecutor.query(`SELECT clave, id_cc FROM cedis_equivalencias`)
+    ];
+
+    const resultados = [];
+    if (ejecutor === db) {
+        resultados.push(...await Promise.all(consultas.map((consultar) => consultar())));
+    } else {
+        for (const consultar of consultas) {
+            resultados.push(await consultar());
+        }
+    }
+    const [productores, fincas, skus, cedis, equivalencias] = resultados;
 
     // Activas por productor + código. Las dadas de baja aparte: sirven para
     // ofrecer reactivarlas en lugar de duplicarlas.
