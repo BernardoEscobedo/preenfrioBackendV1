@@ -138,7 +138,10 @@ const getMovimientoById = async (req, res) => {
             revertido: Boolean(reversa),
             reversa: reversa ?? null,
             // La pantalla lo usa para habilitar o no el botón de revertir
-            puede_revertir: camarasSinAcceso(movimiento, req.camaras).length === 0
+            puede_revertir: !reversa && Number(movimiento.tipo_movimiento) === 2 &&
+                movimiento.id_movimiento_reversa == null && movimiento.id_ocupacion_destino != null &&
+                !/^(Reversa del movimiento #|Traslado bloque)/i.test(String(movimiento.observaciones ?? "")) &&
+                camarasSinAcceso(movimiento, req.camaras).length === 0
         });
     } catch (error) {
         console.error("Error al obtener el movimiento:", error);
@@ -413,7 +416,14 @@ const createMovimiento = async (req, res) => {
 const revertirMovimiento = async (req, res) => {
     try {
         const { id } = req.params;
-        const { motivo, fecha, hora, temperatura } = req.body;
+        const { motivo, fecha, hora, temperatura } = req.body ?? {};
+        if (!/^\d+$/.test(String(id)) || !Number.isSafeInteger(Number(id)) || Number(id) < 1 || Number(id) > 2147483647) {
+            return res.status(400).json({ error: "Identificador de movimiento inválido." });
+        }
+        if (typeof motivo !== "string" || motivo.trim().length < 10 ||
+            [...`Reversa del movimiento #${Number(id)} · ${motivo.trim()}`].length > 250) {
+            return res.status(400).json({ error: "Motivo obligatorio (mínimo 10 caracteres; máximo 250 en observaciones incluyendo la referencia)." });
+        }
 
         const original = await movimientosModel.getMovimientoById(id);
 
@@ -481,59 +491,20 @@ const revertirMovimiento = async (req, res) => {
             });
         }
 
-        // ---- La fruta sigue en el destino ----
-        // Si ya se despachó o se movió otra vez, no hay qué devolver: la
-        // reversa dejaría el destino en negativo (el trigger lo corta con
-        // GREATEST, pero el resultado sería inventario inventado en el
-        // origen).
-        const tableroDestino = await ocupacionesModel.getTablero(
-            {},
-            [Number(original.id_camara_destino)]
-        );
-
-        const enDestino = Number(tableroDestino[0]?.tarimas_ocupadas ?? 0);
-
-        if (enDestino < Number(original.cantidad_tarimas)) {
-            return res.status(409).json({
-                error: `No se puede revertir: el movimiento trasladó ${original.cantidad_tarimas} tarimas a "${original.camara_destino}", pero ahí solo quedan ${enDestino}. Esa fruta ya se movió o se despachó.`
-            });
+        if (original.id_movimiento_reversa != null || /^Reversa del movimiento #/i.test(String(original.observaciones ?? ""))) {
+            return res.status(409).json({ error: "No se puede revertir una reversa." });
         }
-
-        // ---- Espacio en el preenfrío al que regresa ----
-        // Se avisa pero no se bloquea: la fruta ya está físicamente de
-        // vuelta en el andén, el sistema tiene que reflejarlo.
-        const tableroOrigen = await ocupacionesModel.getTablero(
-            {},
-            [Number(original.id_camara_origen)]
-        );
-
-        const libresOrigen = Number(
-            tableroOrigen[0]?.tarimas_disponibles_operativas ?? 0
-        );
-
-        const avisos = [
-            "Ambos movimientos quedan en la bitácora. La trazabilidad del lote mostrará el traslado y su corrección."
-        ];
-
-        if (Number(original.cantidad_tarimas) > libresOrigen) {
-            avisos.push(
-                `⚠️ "${original.camara_origen}" solo tiene ${libresOrigen} espacios libres y regresan ${original.cantidad_tarimas} tarimas: quedará sobreocupada.`
-            );
-        }
+        const avisos = ["Ambos movimientos quedan en la bitácora. La trazabilidad del lote mostrará el traslado y su corrección."];
 
         // ---- Crear el inverso ----
-        const inverso = await movimientosModel.crearInverso({
+        const completo = await movimientosModel.crearInverso({
             original,
             fecha_movimiento: fecha ?? new Date().toISOString().slice(0, 10),
             hora_movimiento: hora ?? new Date().toTimeString().slice(0, 8),
             temperatura: temperatura ?? null,
             id_usuario: req.id_usuario,
-            motivo
+            motivo: motivo.trim()
         });
-
-        const completo = await movimientosModel.getMovimientoById(
-            inverso.id_movimiento
-        );
 
         res.status(201).json({
             mensaje: `Movimiento #${original.id_movimiento} revertido: ${original.cantidad_tarimas} tarimas regresaron de "${original.camara_destino}" a "${original.camara_origen}".`,
@@ -550,6 +521,10 @@ const revertirMovimiento = async (req, res) => {
         });
     } catch (error) {
         console.error("Error al revertir el movimiento:", error);
+        if ([400, 404, 409, 503].includes(error.status)) {
+            return res.status(error.status).json({ error: error.message, codigo: error.codigo,
+                ...(error.idReversa != null ? { id_movimiento_reversa: error.idReversa } : {}) });
+        }
         res.status(500).json({ error: "Error al revertir el movimiento" });
     }
 };
@@ -581,6 +556,10 @@ const deleteMovimiento = async (req, res) => {
             return res.status(403).json({
                 error: "No tienes acceso a ese movimiento"
             });
+        }
+
+        if (camarasSinAcceso(movimiento, req.camaras).length > 0) {
+            return res.status(403).json({ error: "Para eliminar un traslado necesitas acceso a ambas cámaras." });
         }
 
         // Se exige motivo aunque la fila vaya a desaparecer: queda en el
@@ -627,6 +606,9 @@ const deleteMovimiento = async (req, res) => {
     } catch (error) {
         console.error("Error al eliminar el movimiento:", error);
 
+        if ([404, 409, 503].includes(error.status)) {
+            return res.status(error.status).json({ error: error.message, codigo: error.codigo });
+        }
         if (error.code === "23503") {
             return res.status(409).json({
                 error: "No se puede eliminar: otro registro depende de este movimiento"

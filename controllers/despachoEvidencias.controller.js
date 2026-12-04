@@ -23,7 +23,7 @@ import { LIMITES, TIPOS, MIME_PERMITIDOS } from "../middlewares/evidencias.middl
 //   3. POST /despachos/completo  { ..., evidencias: [{ token_carga, item_id }] }
 //      El controller del despacho llama a verificarEvidencias ANTES de la
 //      transacción y registra las evidencias DENTRO de ella. Si el despacho
-//      no se guarda, los archivos se borran (descartarEvidencias).
+//      no se guarda, se conservan hasta una limpieza segura de huérfanos.
 //
 // CATEGORÍAS
 //   1 INOCUIDAD   fotos de la caja: exactamente 4 por caja aprobada
@@ -155,8 +155,8 @@ const crearSesion = async (req, res) => {
 // Verificación (la llama el controller del despacho, ANTES de la transacción)
 // ----------------------------------------------------------------------------
 // Devuelve [{ ...datosDelToken, item_id, archivo }] listos para registrar.
-// Lanza ErrorEvidencia si algo no cuadra (borra los archivos que sí eran
-// del usuario para no dejar basura).
+// Lanza ErrorEvidencia si algo no cuadra. No elimina archivos: otro
+// intento podría haberlos registrado en un despacho confirmado.
 export const verificarEvidencias = async (evidencias, { id_usuario, tipo_unidad }) => {
     const almacen = nombreAlmacenamiento();
     if (!evidencias.length) {
@@ -244,13 +244,13 @@ export const verificarEvidencias = async (evidencias, { id_usuario, tipo_unidad 
     }
 
     if (problemas.length) {
-        await descartarEvidencias(listas);
         throw new ErrorEvidencia(`Se rechazaron las evidencias: ${problemas.slice(0, 6).join("; ")}. Vuelve a tomarlas.`);
     }
     return listas;
 };
 
-/** Borra del almacenamiento los archivos ya verificados (si el despacho no se guarda). */
+/** Función de bajo nivel: no usar en rechazos ni reintentos. Requiere
+ * comprobar de forma segura que los archivos no estén registrados ni en uso. */
 export const descartarEvidencias = async (listas) => {
     await Promise.all(
         (listas ?? []).map((x) => eliminarArchivo(x.item_id).catch((e) => console.error("No se pudo borrar la evidencia:", e.message)))

@@ -242,8 +242,8 @@ const cerrar = async (c, id_despacho, confirmarReasignacion) => {
     await c.query(`UPDATE despachos SET estado = 2 WHERE id_despacho = $1`, [id_despacho]);
 };
 
-const getDespacho = async (id_despacho) =>
-    (await db.query(`SELECT * FROM vw_despachos WHERE id_despacho = $1`, [id_despacho])).rows[0];
+const getDespacho = async (id_despacho, ejecutor = db) =>
+    (await ejecutor.query(`SELECT * FROM vw_despachos WHERE id_despacho = $1`, [id_despacho])).rows[0];
 
 // Evidencia del asistente (inocuidad por caja o carga). token_carga_id es
 // el comprobante de carga que exige fn_validar_evidencia.

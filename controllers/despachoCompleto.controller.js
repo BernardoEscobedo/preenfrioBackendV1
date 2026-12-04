@@ -2,7 +2,7 @@ import { db } from "../database/connection.database.js";
 import m from "../models/despachoCompleto.model.js";
 import t from "../models/despachoTarimas.model.js";
 import { idBiblioteca } from "../utils/sharepoint.js";
-import { verificarEvidencias, descartarEvidencias, ErrorEvidencia, CATEGORIAS } from "./despachoEvidencias.controller.js";
+import { verificarEvidencias, ErrorEvidencia, CATEGORIAS } from "./despachoEvidencias.controller.js";
 
 // ============================================================================
 // DESPACHO EN UN PASO (asistente) · operativo+
@@ -26,7 +26,7 @@ import { verificarEvidencias, descartarEvidencias, ErrorEvidencia, CATEGORIAS } 
 //   7. las EVIDENCIAS: 4 fotos de inocuidad por caja y las de la carga
 //      (máx. 12 fotos y 1 video). Se suben ANTES desde el asistente
 //      (despacho-evidencias/sesion) y se verifican antes de la transacción;
-//      si el despacho no se guarda, los archivos se borran.
+//      los archivos se conservan ante errores hasta una limpieza segura.
 //   8. el cierre (trg_validar_cierre y trg_validar_cierre_full)
 //
 // Un mismo camión puede llevar de los tres orígenes.
@@ -255,9 +255,17 @@ const crearDespachoCompleto = async (req, res) => {
         return res.status(500).json({ error: "Error al verificar las evidencias. No se guardó nada." });
     }
 
-    const client = await db.connect();
+    let client;
+    let transaccionAbierta = false;
+    let commitSolicitado = false;
+    let confirmado = false;
+    let errorCliente;
+    let referencia = null;
+    let respuesta;
     try {
+        client = await db.connect();
         await client.query("BEGIN");
+        transaccionAbierta = true;
         await client.query(
             `SELECT set_config('app.id_usuario', $1, true), set_config('app.motivo', $2, true)`,
             [String(req.id_usuario), MOTIVO_AUDITORIA]
@@ -361,6 +369,7 @@ const crearDespachoCompleto = async (req, res) => {
 
         // ---- Documento ----
         const despacho = await m.crearDespacho(client, { ...d, id_transporte: transporte.id_transporte });
+        referencia = despacho;
 
         // ---- Inspección de las cajas (aplica a toda la fruta) ----
         await m.registrarInspeccion(client, despacho.id_despacho, {
@@ -460,9 +469,12 @@ const crearDespachoCompleto = async (req, res) => {
         }
 
         await m.cerrar(client, despacho.id_despacho, deOtroCliente.length > 0);
-        await client.query("COMMIT");
-
-        const completo = await m.getDespacho(despacho.id_despacho);
+        // Leer desde el mismo cliente, antes de confirmar. Si falla, aún
+        // podemos revertir toda la operación; no depende de otra conexión.
+        const completo = await m.getDespacho(despacho.id_despacho, client);
+        if (!completo || Number(completo.estado) !== 2) {
+            throw new Error("No se pudo recuperar el despacho cerrado dentro de la transacción");
+        }
         const avisos = [];
         if (altas.length) avisos.push(`Se dieron de alta: ${altas.join(", ")}.`);
         if (desarmados.length) avisos.push(`Bloque(s) ${desarmados.join(", ")} quedaron vacíos y se desarmaron.`);
@@ -476,28 +488,68 @@ const crearDespachoCompleto = async (req, res) => {
         }
         avisos.push(`${evidencias.length} evidencia(s) guardada(s): inocuidad y carga.`);
 
-        res.status(201).json({
+        respuesta = {
             mensaje: `Despacho ${completo.folio_despacho} confirmado: ${completo.cantidad_tarimas} tarimas y ${completo.cantidad_cajas} cajas salieron a ${completo.cliente} · ${completo.cedis}`,
             despacho: completo,
             avisos
-        });
+        };
+
+        commitSolicitado = true;
+        const resultadoCommit = await client.query("COMMIT");
+        if (resultadoCommit.command !== "COMMIT") {
+            throw new Error("PostgreSQL no confirmó COMMIT");
+        }
+        confirmado = true;
+        transaccionAbierta = false;
     } catch (error) {
-        await client.query("ROLLBACK");
-        // El despacho no se guardó: sus fotos tampoco se quedan
-        await descartarEvidencias(evidencias);
+        // Un error de red durante COMMIT no permite saber si se confirmó.
+        // No borrar archivos ni invitar a repetir el despacho a ciegas.
+        if (commitSolicitado && !confirmado) {
+            errorCliente = error;
+            console.error("Resultado de COMMIT no confirmado:", error);
+            return res.status(503).json({
+                error: "No se pudo verificar el resultado del despacho. Consulta el folio antes de repetir la operación.",
+                codigo: "DESPACHO_RESULTADO_INCIERTO",
+                id_despacho: referencia?.id_despacho ?? null,
+                folio_despacho: referencia?.folio_despacho ?? null
+            });
+        }
+        if (transaccionAbierta) {
+            try {
+                await client.query("ROLLBACK");
+            } catch (errorRollback) {
+                errorCliente = errorRollback;
+                console.error("Error al revertir la transacción:", errorRollback);
+                return res.status(503).json({
+                    error: "No se pudo verificar la cancelación de la transacción. Consulta el historial antes de repetir la operación.",
+                    codigo: "DESPACHO_RESULTADO_INCIERTO",
+                    id_despacho: referencia?.id_despacho ?? null,
+                    folio_despacho: referencia?.folio_despacho ?? null
+                });
+            }
+        } else if (client) {
+            errorCliente = error;
+        }
+        // Conservar evidencias: otro intento puede haberlas registrado.
+        // La depuración de huérfanos requiere una política separada.
         if (error instanceof ErrorNegocio) {
             return res.status(error.status).json({ error: `${error.message}. No se guardó nada.` });
         }
         console.error("Error al confirmar el despacho:", error);
         if (error.code === "P0001") return res.status(409).json({ error: `${error.message}. No se guardó nada.` });
+        if (error.code === "23505" && ["evidencias_archivos_pkey", "evidencias_archivos_token_carga_id_key"].includes(error.constraint)) {
+            return res.status(409).json({ error: "Una evidencia ya está registrada. Consulta el historial del despacho antes de repetirlo. No se guardó este intento." });
+        }
         if (error.code === "23505")
             return res.status(409).json({ error: "Alguno de los datos nuevos ya existe (celular o placas). Actualiza y elígelo de la lista. No se guardó nada." });
         if (error.code === "23503" || error.code === "23514")
             return res.status(409).json({ error: `La BD rechazó el despacho: ${error.message}. No se guardó nada.` });
-        res.status(500).json({ error: "Error al confirmar el despacho. No se guardó nada." });
+        return res.status(500).json({ error: "Error al confirmar el despacho. No se guardó nada." });
     } finally {
-        client.release();
+        if (client) client.release(errorCliente);
     }
+    // La respuesta HTTP queda fuera del bloque que gestiona el rollback.
+    return res.status(201).json(respuesta);
 };
 
 export const despachoCompletoController = { getTarimas, getClientesDirecto, crearDespachoCompleto };

@@ -89,9 +89,12 @@ const getMovimientos = async (
     return result.rows;
 };
 
-const getMovimientoById = async (id_movimiento) => {
-    const result = await db.query(
-        `SELECT * FROM vw_movimientos WHERE id_movimiento = $1`,
+const getMovimientoById = async (id_movimiento, ejecutor = db) => {
+    const result = await ejecutor.query(
+        `SELECT v.*, m.id_ocupacion_destino, m.id_movimiento_reversa
+         FROM vw_movimientos v
+         JOIN movimientos_inventario m USING (id_movimiento)
+         WHERE v.id_movimiento = $1`,
         [id_movimiento]
     );
     return result.rows[0];
@@ -208,91 +211,139 @@ const createMovimiento = async ({
 //   de una cámara se movió dos veces el mismo día, o cuando hay que
 //   explicarle a un cliente qué pasó con su fruta.
 //
-// SOBRE LA OCUPACIÓN DE ORIGEN DEL INVERSO
-//   Se busca la ocupación activa de la cámara DESTINO del original: ahí es
-//   donde está ahora la fruta. Puede no ser la misma fila que antes —si se
-//   había cerrado, el trigger creó una nueva— por eso se consulta en vez de
-//   asumirla.
-const crearInverso = async ({
-    original,
-    fecha_movimiento,
-    hora_movimiento,
-    temperatura,
-    id_usuario,
-    motivo
-}) => {
-    const client = await db.connect();
+// La ocupación de origen de la reversa es EXACTAMENTE la ocupación destino
+// registrada por el trigger del traslado original. No se infiere por cámara.
+const errorReversa = (status, message, codigo) =>
+    Object.assign(new Error(message), { status, codigo });
 
-    try {
-        await client.query("BEGIN");
+const esReversa = (movimiento) => movimiento.id_movimiento_reversa != null ||
+    /^Reversa del movimiento #/i.test(String(movimiento.observaciones ?? ""));
 
-        // La fruta está ahora en la cámara destino del movimiento original
-        const ocupacion = await client.query(
-            `
-            SELECT id_ocupacion FROM ocupaciones_camaras
-            WHERE id_camara = $1 AND tipo_ocupacion = 1 AND estado = 1
-            LIMIT 1
-            `,
-            [original.id_camara_destino]
-        );
-
-        const idOcupacionOrigen = ocupacion.rows[0]?.id_ocupacion ?? null;
-
-        const result = await client.query(
-            `
-            INSERT INTO movimientos_inventario (
-                id_produccion, id_ocupacion_origen, tipo_movimiento,
-                id_camara_origen, id_camara_destino,
-                fecha_movimiento, hora_movimiento,
-                cantidad_tarimas, cantidad_cajas,
-                temperatura, id_usuario, observaciones
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-            RETURNING *
-            `,
-            [
-                original.id_produccion,
-                idOcupacionOrigen,
-                original.tipo_movimiento,
-                // Cámaras intercambiadas: eso es lo que lo hace inverso
-                original.id_camara_destino,
-                original.id_camara_origen,
-                fecha_movimiento,
-                hora_movimiento,
-                original.cantidad_tarimas,
-                original.cantidad_cajas,
-                temperatura,
-                id_usuario,
-                // La referencia al original es lo que hace auditable la
-                // corrección: sin ella, las dos filas parecen dos traslados
-                // independientes.
-                `Reversa del movimiento #${original.id_movimiento} · ${motivo}`
-            ]
-        );
-
-        await client.query("COMMIT");
-        return result.rows[0];
-    } catch (error) {
-        await client.query("ROLLBACK");
-        throw error;
-    } finally {
-        client.release();
-    }
-};
-
-// Busca si un movimiento ya fue revertido. Evita la doble corrección, que
-// dejaría la fruta de vuelta en el destino equivocado.
-const getReversaDe = async (id_movimiento) => {
-    const result = await db.query(
-        `
-        SELECT id_movimiento, fecha_movimiento, hora_movimiento, observaciones
-        FROM movimientos_inventario
-        WHERE observaciones LIKE 'Reversa del movimiento #' || $1 || ' ·%'
-        LIMIT 1
-        `,
+// Incluye reversas históricas que solo guardaban la referencia en texto.
+const getReversaDe = async (id_movimiento, ejecutor = db) => {
+    const result = await ejecutor.query(
+        `SELECT id_movimiento, fecha_movimiento, hora_movimiento, observaciones,
+                id_movimiento_reversa
+         FROM movimientos_inventario
+         WHERE id_movimiento_reversa = $1::INT
+            OR (id_movimiento_reversa IS NULL AND
+                observaciones LIKE ('Reversa del movimiento #' || $1::INT::TEXT || ' ·%'))
+         ORDER BY (id_movimiento_reversa IS NOT NULL) DESC, id_movimiento
+         LIMIT 1`,
         [id_movimiento]
     );
     return result.rows[0];
+};
+
+const crearInverso = async ({
+    original, fecha_movimiento, hora_movimiento, temperatura, id_usuario, motivo
+}) => {
+    const client = await db.connect();
+    let iniciada = false;
+    let confirmando = false;
+    let descartar = false;
+    let idReversa = null;
+    try {
+        await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+        iniciada = true;
+        // Mismo bloqueo que trg_bloquear_inventario; antes de leer o bloquear filas.
+        await client.query("SELECT pg_advisory_xact_lock(712026, 1)");
+        const { rows: [actual] } = await client.query(
+            `SELECT * FROM movimientos_inventario WHERE id_movimiento = $1 FOR UPDATE`,
+            [original.id_movimiento]
+        );
+        if (!actual) throw errorReversa(404, "Movimiento no encontrado.", "MOVIMIENTO_NO_EXISTE");
+        if (actual.id_camara_origen !== original.id_camara_origen ||
+            actual.id_camara_destino !== original.id_camara_destino) {
+            throw errorReversa(409, "El movimiento cambió; actualiza la pantalla.", "MOVIMIENTO_CAMBIO");
+        }
+        if (Number(actual.tipo_movimiento) !== 2 || esReversa(actual) || actual.id_despacho != null ||
+            String(actual.observaciones ?? "").startsWith("Traslado bloque")) {
+            throw errorReversa(409, "Solo se pueden revertir traslados sueltos originales.", "REVERSA_NO_PERMITIDA");
+        }
+        if (await getReversaDe(actual.id_movimiento, client)) {
+            throw errorReversa(409, "Este movimiento ya fue revertido.", "MOVIMIENTO_YA_REVERTIDO");
+        }
+        if (actual.id_ocupacion_destino == null || actual.id_ocupacion_origen == null ||
+            actual.id_camara_origen == null || actual.id_camara_destino == null || actual.id_produccion == null) {
+            throw errorReversa(409, "Movimiento histórico sin trazabilidad exacta; requiere conciliación.", "REVERSA_SIN_TRAZABILIDAD");
+        }
+        const { rows: [ocupacion] } = await client.query(
+            `SELECT o.*, r.id_produccion
+             FROM ocupaciones_camaras o
+             JOIN recepciones r ON r.id_recepcion = o.id_recepcion
+             WHERE o.id_ocupacion = $1 FOR UPDATE OF o`,
+            [actual.id_ocupacion_destino]
+        );
+        if (!ocupacion || ocupacion.estado !== 1 || ocupacion.tipo_ocupacion !== 1 ||
+            ocupacion.trazabilidad_verificada !== true ||
+            ocupacion.id_camara !== actual.id_camara_destino ||
+            ocupacion.id_produccion !== actual.id_produccion ||
+            Number(ocupacion.cantidad_tarimas) < Number(actual.cantidad_tarimas) ||
+            Number(ocupacion.cantidad_cajas) < Number(actual.cantidad_cajas)) {
+            throw errorReversa(409, "La ocupación destino exacta ya no tiene inventario suficiente o está pendiente de conciliación.", "REVERSA_SIN_INVENTARIO");
+        }
+        // No revertir fruta que actualmente pertenece a un bloque: el INSERT
+        // de movimientos no cambia la ubicación física de sus tarimas.
+        const bloques = await getBloquesConLote(actual.id_produccion, actual.id_camara_destino, client);
+        if (bloques.length) {
+            throw errorReversa(409, "El lote está armado en un bloque en la cámara destino; requiere corrección coordinada.", "REVERSA_LOTE_EN_BLOQUE");
+        }
+        const observaciones = `Reversa del movimiento #${actual.id_movimiento} · ${String(motivo ?? "").trim()}`;
+        if (typeof motivo !== "string" || motivo.trim().length < 10 || [...observaciones].length > 250) {
+            throw errorReversa(400, "El motivo debe tener al menos 10 caracteres y caber en las 250 posiciones de observaciones, incluida la referencia.", "REVERSA_MOTIVO_INVALIDO");
+        }
+        // Los triggers validan capacidad (cajas y tarimas), mantenimiento,
+        // correspondencia con el original y disponibilidad nuevamente.
+        const { rows: [insertado] } = await client.query(
+            `INSERT INTO movimientos_inventario (
+                id_produccion, id_ocupacion_origen, tipo_movimiento,
+                id_camara_origen, id_camara_destino, fecha_movimiento, hora_movimiento,
+                cantidad_tarimas, cantidad_cajas, temperatura, id_usuario,
+                observaciones, id_movimiento_reversa
+             ) VALUES ($1,$2,2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+             RETURNING id_movimiento`,
+            [actual.id_produccion, actual.id_ocupacion_destino,
+             actual.id_camara_destino, actual.id_camara_origen,
+             fecha_movimiento, hora_movimiento, actual.cantidad_tarimas,
+             actual.cantidad_cajas, temperatura, id_usuario, observaciones,
+             actual.id_movimiento]
+        );
+        idReversa = insertado.id_movimiento;
+        // La vista se consulta después de que el trigger AFTER INSERT completó
+        // la ocupación destino, pero antes de confirmar la transacción.
+        const completo = await getMovimientoById(idReversa, client);
+        if (!completo) throw new Error("No se recuperó la reversa dentro de la transacción.");
+        confirmando = true;
+        const commit = await client.query("COMMIT");
+        if (commit.command !== "COMMIT") throw new Error("COMMIT no confirmado.");
+        iniciada = false;
+        return completo;
+    } catch (error) {
+        if (confirmando) {
+            // No afirmar que se deshizo: el servidor pudo confirmar y perderse
+            // la respuesta. Descartar el cliente y consultar antes de reintentar.
+            descartar = true;
+            throw Object.assign(errorReversa(503, "No se pudo confirmar el resultado de la reversa. Consulta la bitácora antes de repetirla.", "REVERSA_RESULTADO_INCIERTO"), { idReversa, cause: error });
+        }
+        if (iniciada) {
+            try { await client.query("ROLLBACK"); }
+            catch (rollbackError) {
+                descartar = true;
+                console.error("Error al deshacer la reversa:", rollbackError);
+                throw errorReversa(503, "No se pudo cerrar la transacción. Consulta la bitácora antes de reintentar.", "REVERSA_TRANSACCION_NO_CONFIRMADA");
+            }
+        } else { descartar = true; }
+        if (error.code === "23505" && error.constraint === "uq_movimiento_reversa") {
+            throw errorReversa(409, "Este movimiento ya fue revertido.", "MOVIMIENTO_YA_REVERTIDO");
+        }
+        if (error.code === "P0001") {
+            throw errorReversa(409, error.message, "REVERSA_RECHAZADA_POR_BD");
+        }
+        throw error;
+    } finally {
+        client.release(descartar);
+    }
 };
 
 // ----------------------------------------------------------------------------
@@ -305,11 +356,47 @@ const getReversaDe = async (id_movimiento) => {
 //
 // Para todo lo demás está crearInverso(), que deja rastro.
 const deleteMovimiento = async (id_movimiento) => {
-    const result = await db.query(
-        `DELETE FROM movimientos_inventario WHERE id_movimiento = $1 RETURNING *`,
-        [id_movimiento]
-    );
-    return result.rows[0];
+    const client = await db.connect();
+    let descartar = false;
+    let confirmando = false;
+    try {
+        await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+        await client.query("SELECT pg_advisory_xact_lock(712026, 1)");
+        const { rows: [actual] } = await client.query(
+            `SELECT * FROM movimientos_inventario WHERE id_movimiento = $1 FOR UPDATE`, [id_movimiento]
+        );
+        if (!actual) throw errorReversa(404, "Movimiento no encontrado.", "MOVIMIENTO_NO_EXISTE");
+        if (actual.tipo_movimiento !== 2 || actual.id_despacho != null || esReversa(actual) ||
+            String(actual.observaciones ?? "").startsWith("Traslado bloque") ||
+            await getReversaDe(id_movimiento, client)) {
+            throw errorReversa(409, "No se elimina un movimiento ligado a una reversa, bloque, recepción o despacho.", "BORRADO_NO_PERMITIDO");
+        }
+        if (actual.id_ocupacion_destino == null || actual.id_ocupacion_origen == null) {
+            throw errorReversa(409, "Movimiento sin trazabilidad exacta; requiere conciliación.", "BORRADO_NO_PERMITIDO");
+        }
+        if ((await getBloquesConLote(actual.id_produccion, actual.id_camara_destino, client)).length) {
+            throw errorReversa(409, "El lote pertenece a un bloque; requiere corrección coordinada.", "BORRADO_NO_PERMITIDO");
+        }
+        const { rows: [retorno] } = await client.query(
+            `SELECT estado, public.fn_camara_bloqueada(id_camara) AS bloqueada FROM camaras WHERE id_camara = $1`,
+            [actual.id_camara_origen]
+        );
+        if (!retorno || retorno.estado !== 1 || retorno.bloqueada) {
+            throw errorReversa(409, "La cámara de retorno no está disponible.", "BORRADO_NO_PERMITIDO");
+        }
+        const result = await client.query(`DELETE FROM movimientos_inventario WHERE id_movimiento = $1 RETURNING *`, [id_movimiento]);
+        confirmando = true;
+        if ((await client.query("COMMIT")).command !== "COMMIT") throw new Error("COMMIT no confirmado.");
+        return result.rows[0];
+    } catch (error) {
+        if (confirmando) {
+            descartar = true;
+            throw errorReversa(503, "Resultado del borrado incierto; consulta la bitácora antes de repetirlo.", "BORRADO_RESULTADO_INCIERTO");
+        }
+        try { await client.query("ROLLBACK"); } catch { descartar = true; }
+        if (error.code === "P0001") throw errorReversa(409, error.message, "BORRADO_RECHAZADO_POR_BD");
+        throw error;
+    } finally { client.release(descartar); }
 };
 
 // Si el movimiento generó una línea de despacho, no se toca suelto: el
@@ -387,8 +474,8 @@ const getResumen = async (
 // Si lo está, se traslada con el bloque (POST /movimientos/bloque): moverlo
 // suelto dejaría las tarimas del bloque apuntando a una cámara donde ya no
 // está la fruta.
-const getBloquesConLote = async (id_produccion, id_camara) => {
-    const result = await db.query(
+const getBloquesConLote = async (id_produccion, id_camara, ejecutor = db) => {
+    const result = await ejecutor.query(
         `
         SELECT DISTINCT b.codigo_bloque
         FROM bloques_tarimas_detalle d
