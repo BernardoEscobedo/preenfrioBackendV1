@@ -1,11 +1,28 @@
+import { aFechaISO, hoyISO, sumarDiasISO } from "../utils/fechas.js";
 // ============================================================================
 // VALIDACIONES DE DESPACHOS
 // ============================================================================
-// AquÃ­ se valida el FORMATO del documento, del picking y de la inspecciÃ³n.
-// Lo que exige consultar la BD â€”que el transporte estÃ© completo y activo,
-// que la ocupaciÃ³n tenga fruta suficiente, que el despacho siga en
-// borradorâ€” vive en el controller.
+// Aquí se valida el FORMATO del documento, del picking y de la inspección.
+// Lo que exige consultar la BD —que el transporte esté completo y activo,
+// que la ocupación tenga fruta suficiente, que el despacho siga en
+// borrador— vive en el controller.
+//
+// FECHAS (utils/fechas.js)
+//   fecha_despacho y fecha_cita son DÍAS, no instantes: se normalizan a
+//   'AAAA-MM-DD' con aFechaISO y se comparan como texto. El "hoy" sale de
+//   hoyISO(), en la zona de operación, no en la del servidor. Antes se usaba
+//   new Date("AAAA-MM-DD"), que es medianoche UTC: en Tapachula eso es el
+//   día anterior a las 18:00 y el tope de 30 días se corría un día.
 // ============================================================================
+
+const REGEX_HORA = /^([01]\d|2[0-3]):([0-5]\d)(:([0-5]\d))?$/;
+
+// Tope de captura: una tarima de 48 cajas (60 con holgura). Solo atrapa el
+// error de dedo; el tope real por SKU lo valida el armado de bloques.
+const MAX_CAJAS_POR_TARIMA = 60;
+
+// Días hacia adelante que se permite programar un despacho.
+const DIAS_MAX_ADELANTE = 30;
 
 // ----------------------------------------------------------------------------
 // Encabezado del despacho
@@ -26,14 +43,14 @@ export const validarDespacho = (req, res, next) => {
     // ---- Transporte ----
     if (!id_transporte || isNaN(Number(id_transporte))) {
         return res.status(400).json({
-            error: 'El campo "id_transporte" es obligatorio y debe ser numÃ©rico'
+            error: 'El campo "id_transporte" es obligatorio y debe ser numérico'
         });
     }
 
     // ---- Cliente / CEDIS ----
     if (!id_cc || isNaN(Number(id_cc))) {
         return res.status(400).json({
-            error: 'El campo "id_cc" es obligatorio: indica a quÃ© cliente y CEDIS va el despacho'
+            error: 'El campo "id_cc" es obligatorio: indica a qué cliente y CEDIS va el despacho'
         });
     }
 
@@ -43,32 +60,27 @@ export const validarDespacho = (req, res, next) => {
             error: 'El campo "fecha_despacho" es obligatorio'
         });
     }
-
-    const fecha = new Date(fecha_despacho);
-    if (isNaN(fecha.getTime())) {
+    const fecha = aFechaISO(fecha_despacho);
+    if (!fecha) {
         return res.status(400).json({
-            error: 'El campo "fecha_despacho" no es una fecha vÃ¡lida (usa AAAA-MM-DD)'
+            error: 'El campo "fecha_despacho" no es una fecha válida (usa AAAA-MM-DD)'
         });
     }
-
-    // A diferencia de recepciones y movimientos, aquÃ­ SÃ se permite fecha
-    // futura: los despachos se programan con dÃ­as de anticipaciÃ³n contra la
-    // cita del CEDIS. El tope de 30 dÃ­as atrapa el error de dedo en el aÃ±o.
-    const limite = new Date();
-    limite.setDate(limite.getDate() + 30);
-
-    if (fecha > limite) {
+    // A diferencia de recepciones y movimientos, aquí SÍ se permite fecha
+    // futura: los despachos se programan con días de anticipación contra la
+    // cita del CEDIS. El tope de 30 días atrapa el error de dedo en el año.
+    if (fecha > sumarDiasISO(hoyISO(), DIAS_MAX_ADELANTE)) {
         return res.status(400).json({
-            error: "La fecha de despacho estÃ¡ a mÃ¡s de 30 dÃ­as: revisa el dato"
+            error: `La fecha de despacho está a más de ${DIAS_MAX_ADELANTE} días: revisa el dato`
         });
     }
 
     // ---- Hora de salida ----
-    // Opcional al crear el borrador: cuando se arma el picking todavÃ­a no
-    // se sabe a quÃ© hora sale el camiÃ³n.
+    // Opcional al crear el borrador: cuando se arma el picking todavía no
+    // se sabe a qué hora sale el camión.
     let horaNorm = null;
     if (hora_salida) {
-        if (!/^([01]\d|2[0-3]):([0-5]\d)(:([0-5]\d))?$/.test(String(hora_salida))) {
+        if (!REGEX_HORA.test(String(hora_salida))) {
             return res.status(400).json({
                 error: 'El campo "hora_salida" debe tener formato HH:MM o HH:MM:SS'
             });
@@ -77,28 +89,26 @@ export const validarDespacho = (req, res, next) => {
     }
 
     // ---- Fecha de cita ----
-    // Se hereda de la producciÃ³n, pero se puede ajustar: las citas se
+    // Se hereda de la producción, pero se puede ajustar: las citas se
     // reprograman.
     let fechaCitaNorm = null;
     if (fecha_cita) {
-        const fc = new Date(fecha_cita);
-        if (isNaN(fc.getTime())) {
+        fechaCitaNorm = aFechaISO(fecha_cita);
+        if (!fechaCitaNorm) {
             return res.status(400).json({
-                error: 'El campo "fecha_cita" no es una fecha vÃ¡lida (usa AAAA-MM-DD)'
+                error: 'El campo "fecha_cita" no es una fecha válida (usa AAAA-MM-DD)'
             });
         }
-
-        // Llegar antes de salir es imposible.
-        if (fc < fecha) {
+        // Llegar antes de salir es imposible. El mismo día sí es válido.
+        if (fechaCitaNorm < fecha) {
             return res.status(400).json({
                 error: "La fecha de cita no puede ser anterior a la fecha de despacho"
             });
         }
-        fechaCitaNorm = fecha_cita;
     }
 
     // ---- Temperatura de salida ----
-    // El dato que respalda la cadena de frÃ­o ante el cliente. Mismo rango
+    // El dato que respalda la cadena de frío ante el cliente. Mismo rango
     // que en recepciones y movimientos.
     let tempNum = null;
     if (
@@ -109,12 +119,12 @@ export const validarDespacho = (req, res, next) => {
         tempNum = Number(temperatura_salida);
         if (isNaN(tempNum)) {
             return res.status(400).json({
-                error: 'El campo "temperatura_salida" debe ser numÃ©rico'
+                error: 'El campo "temperatura_salida" debe ser numérico'
             });
         }
         if (tempNum < -5 || tempNum > 45) {
             return res.status(400).json({
-                error: 'El campo "temperatura_salida" estÃ¡ fuera de rango (-5 a 45 Â°C)'
+                error: 'El campo "temperatura_salida" está fuera de rango (-5 a 45 °C)'
             });
         }
     }
@@ -125,22 +135,21 @@ export const validarDespacho = (req, res, next) => {
             error: 'El campo "orden_venta" no puede exceder 50 caracteres'
         });
     }
-
     if (cita && String(cita).length > 50) {
         return res.status(400).json({
             error: 'El campo "cita" no puede exceder 50 caracteres'
         });
     }
-
     if (observaciones && String(observaciones).length > 250) {
         return res.status(400).json({
             error: 'El campo "observaciones" no puede exceder 250 caracteres'
         });
     }
 
-    // ---- NormalizaciÃ³n ----
+    // ---- Normalización ----
     req.body.id_transporte = Number(id_transporte);
     req.body.id_cc = Number(id_cc);
+    req.body.fecha_despacho = fecha;
     req.body.hora_salida = horaNorm;
     req.body.fecha_cita = fechaCitaNorm;
     req.body.temperatura_salida = tempNum;
@@ -150,7 +159,7 @@ export const validarDespacho = (req, res, next) => {
     req.body.cita = cita ? String(cita).trim().toUpperCase() : null;
     req.body.observaciones = observaciones ? String(observaciones).trim() : null;
 
-    // La inspecciÃ³n NO se captura en el encabezado: tiene su propio
+    // La inspección NO se captura en el encabezado: tiene su propio
     // endpoint. Se descarta para que el PUT no pueda aprobarla de paso.
     delete req.body.inocuidad;
     delete req.body.inocuidad_fecha;
@@ -161,18 +170,18 @@ export const validarDespacho = (req, res, next) => {
 };
 
 // ----------------------------------------------------------------------------
-// InspecciÃ³n de inocuidad del despacho
+// Inspección de inocuidad del despacho
 // ----------------------------------------------------------------------------
-// Resultado de revisar la caja en el andÃ©n ANTES de cargar: limpieza,
+// Resultado de revisar la caja en el andén ANTES de cargar: limpieza,
 // olores, plagas y estado de la unidad.
-//   1 = aprobada Â· 0 = rechazada
+//   1 = aprobada · 0 = rechazada
 //
-// âš ï¸ NO hay valor por defecto. El middleware anterior de transportes
-// asumÃ­a 1 si el campo no venÃ­a: omitir el dato aprobaba la unidad. AquÃ­
-// una inspecciÃ³n no capturada es un 400, nunca una aprobaciÃ³n.
+// ⚠️ NO hay valor por defecto. El middleware anterior de transportes
+// asumía 1 si el campo no venía: omitir el dato aprobaba la unidad. Aquí
+// una inspección no capturada es un 400, nunca una aprobación.
 //
 // El usuario y la fecha NO se reciben del body: el usuario sale de la
-// sesiÃ³n (req.id_usuario) y la fecha la pone la BD.
+// sesión (req.id_usuario) y la fecha la pone la BD.
 export const validarInocuidadDespacho = (req, res, next) => {
     const { inocuidad, inocuidad_observaciones } = req.body;
 
@@ -181,14 +190,12 @@ export const validarInocuidadDespacho = (req, res, next) => {
             error: 'El campo "inocuidad" es obligatorio: 1 (aprobada) o 0 (rechazada)'
         });
     }
-
     const inocuidadNum = Number(inocuidad);
     if (![0, 1].includes(inocuidadNum)) {
         return res.status(400).json({
             error: 'El campo "inocuidad" debe ser 1 (aprobada) o 0 (rechazada)'
         });
     }
-
     if (
         inocuidad_observaciones !== undefined &&
         inocuidad_observaciones !== null &&
@@ -209,7 +216,7 @@ export const validarInocuidadDespacho = (req, res, next) => {
 };
 
 // ----------------------------------------------------------------------------
-// LÃ­nea del picking
+// Línea del picking
 // ----------------------------------------------------------------------------
 export const validarLinea = (req, res, next) => {
     const {
@@ -221,23 +228,23 @@ export const validarLinea = (req, res, next) => {
         observaciones
     } = req.body;
 
-    // ---- OcupaciÃ³n de origen ----
-    // Obligatoria. El trigger puede deducir la cÃ¡mara sin ella, pero
-    // entonces descontarÃ­a de "la activa de la cÃ¡mara" con LIMIT 1, que es
-    // el montÃ³n equivocado en cuanto conviven varios procesos.
+    // ---- Ocupación de origen ----
+    // Obligatoria. El trigger puede deducir la cámara sin ella, pero
+    // entonces descontaría de "la activa de la cámara" con LIMIT 1, que es
+    // el montón equivocado en cuanto conviven varios procesos.
     if (!id_ocupacion_origen || isNaN(Number(id_ocupacion_origen))) {
         return res.status(400).json({
-            error: 'El campo "id_ocupacion_origen" es obligatorio: indica de quÃ© montÃ³n exacto sale la fruta'
+            error: 'El campo "id_ocupacion_origen" es obligatorio: indica de qué montón exacto sale la fruta'
         });
     }
 
-    // ---- Bloque fÃ­sico ----
+    // ---- Bloque físico ----
     // Opcional: no toda la fruta se maneja en bloques armados.
     let bloqueNum = null;
     if (id_bloque !== undefined && id_bloque !== null && id_bloque !== "") {
         if (isNaN(Number(id_bloque))) {
             return res.status(400).json({
-                error: 'El campo "id_bloque" debe ser numÃ©rico o nulo'
+                error: 'El campo "id_bloque" debe ser numérico o nulo'
             });
         }
         bloqueNum = Number(id_bloque);
@@ -247,56 +254,53 @@ export const validarLinea = (req, res, next) => {
     const tarimas = cantidad_tarimas === undefined || cantidad_tarimas === null
         ? 0
         : Number(cantidad_tarimas);
-
     if (isNaN(tarimas) || !Number.isInteger(tarimas) || tarimas < 0) {
         return res.status(400).json({
-            error: 'El campo "cantidad_tarimas" debe ser un nÃºmero entero mayor o igual a 0'
+            error: 'El campo "cantidad_tarimas" debe ser un número entero mayor o igual a 0'
         });
     }
 
     const cajas = cantidad_cajas === undefined || cantidad_cajas === null
         ? 0
         : Number(cantidad_cajas);
-
     if (isNaN(cajas) || !Number.isInteger(cajas) || cajas < 0) {
         return res.status(400).json({
-            error: 'El campo "cantidad_cajas" debe ser un nÃºmero entero mayor o igual a 0'
+            error: 'El campo "cantidad_cajas" debe ser un número entero mayor o igual a 0'
         });
     }
 
     if (tarimas === 0 && cajas === 0) {
         return res.status(400).json({
-            error: "La lÃ­nea debe llevar al menos una tarima o una caja"
+            error: "La línea debe llevar al menos una tarima o una caja"
         });
     }
 
-    // Coherencia cajas â†” tarimas. Mismo criterio que el resto del sistema.
+    // Coherencia cajas ↔ tarimas. Mismo criterio que el resto del sistema.
     if (tarimas > 0 && cajas > 0) {
         if (tarimas > cajas) {
             return res.status(400).json({
                 error: `Revisa las cantidades: ${tarimas} tarimas con solo ${cajas} cajas no es posible`
             });
         }
-
-        if (cajas > tarimas * 60) {
+        if (cajas > tarimas * MAX_CAJAS_POR_TARIMA) {
             return res.status(400).json({
-                error: `Revisa las cantidades: ${cajas} cajas no caben en ${tarimas} tarimas (mÃ¡ximo ~48 por tarima)`
+                error: `Revisa las cantidades: ${cajas} cajas no caben en ${tarimas} tarimas (máximo ${MAX_CAJAS_POR_TARIMA} por tarima)`
             });
         }
     }
 
-    // ---- Temperatura de la lÃ­nea ----
+    // ---- Temperatura de la línea ----
     let tempNum = null;
     if (temperatura !== undefined && temperatura !== null && temperatura !== "") {
         tempNum = Number(temperatura);
         if (isNaN(tempNum)) {
             return res.status(400).json({
-                error: 'El campo "temperatura" debe ser numÃ©rico'
+                error: 'El campo "temperatura" debe ser numérico'
             });
         }
         if (tempNum < -5 || tempNum > 45) {
             return res.status(400).json({
-                error: 'El campo "temperatura" estÃ¡ fuera de rango (-5 a 45 Â°C)'
+                error: 'El campo "temperatura" está fuera de rango (-5 a 45 °C)'
             });
         }
     }
@@ -307,7 +311,7 @@ export const validarLinea = (req, res, next) => {
         });
     }
 
-    // ---- NormalizaciÃ³n ----
+    // ---- Normalización ----
     req.body.id_ocupacion_origen = Number(id_ocupacion_origen);
     req.body.id_bloque = bloqueNum;
     req.body.cantidad_tarimas = tarimas;
@@ -319,11 +323,11 @@ export const validarLinea = (req, res, next) => {
 };
 
 // ----------------------------------------------------------------------------
-// Motivo de correcciÃ³n
+// Motivo de corrección
 // ----------------------------------------------------------------------------
 // Se exige al editar un despacho CERRADO o al reabrirlo. Sin motivo, la
-// tabla de auditorÃ­a no sirve de nada: seis meses despuÃ©s nadie recuerda
-// por quÃ© se tocÃ³ un documento que ya habÃ­a salido.
+// tabla de auditoría no sirve de nada: seis meses después nadie recuerda
+// por qué se tocó un documento que ya había salido.
 export const validarMotivo = (req, res, next) => {
     const { motivo } = req.body;
 
@@ -332,13 +336,11 @@ export const validarMotivo = (req, res, next) => {
             error: 'El campo "motivo" es obligatorio para modificar un despacho cerrado'
         });
     }
-
     if (motivo.trim().length < 10) {
         return res.status(400).json({
-            error: 'El campo "motivo" debe explicar la correcciÃ³n: usa al menos 10 caracteres'
+            error: 'El campo "motivo" debe explicar la corrección: usa al menos 10 caracteres'
         });
     }
-
     if (motivo.length > 250) {
         return res.status(400).json({
             error: 'El campo "motivo" no puede exceder 250 caracteres'
@@ -351,24 +353,20 @@ export const validarMotivo = (req, res, next) => {
 
 export const validarIdDespacho = (req, res, next) => {
     const { id } = req.params;
-
     if (!id || isNaN(Number(id))) {
         return res.status(400).json({
-            error: "El id de despacho debe ser un nÃºmero vÃ¡lido"
+            error: "El id de despacho debe ser un número válido"
         });
     }
-
     next();
 };
 
 export const validarIdDetalle = (req, res, next) => {
     const { id_detalle } = req.params;
-
     if (!id_detalle || isNaN(Number(id_detalle))) {
         return res.status(400).json({
-            error: "El id de la lÃ­nea debe ser un nÃºmero vÃ¡lido"
+            error: "El id de la línea debe ser un número válido"
         });
     }
-
     next();
 };
