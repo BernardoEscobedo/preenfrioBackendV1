@@ -3,7 +3,6 @@ import m from "../models/despachoCompleto.model.js";
 import t from "../models/despachoTarimas.model.js";
 import { idBiblioteca } from "../utils/sharepoint.js";
 import { verificarEvidencias, ErrorEvidencia, CATEGORIAS } from "./despachoEvidencias.controller.js";
-
 // ============================================================================
 // DESPACHO EN UN PASO (asistente) · operativo+
 // ============================================================================
@@ -49,22 +48,36 @@ import { verificarEvidencias, ErrorEvidencia, CATEGORIAS } from "./despachoEvide
 // ⚠️ CONTEXTO DE AUDITORÍA
 //   fn_auditar_inocuidad_cierre_despacho EXIGE app.id_usuario en la
 //   transacción. Se fija al inicio junto con app.motivo.
+//
+// ERRORES DE LA BD (23503 / 23514)
+//   El detalle técnico (tabla, constraint, columna) solo va al log del
+//   servidor. Al cliente se le responde un mensaje claro sin nombres
+//   internos. Los mensajes de los triggers (P0001) sí se muestran: los
+//   escribimos nosotros y están pensados para el usuario.
 // ============================================================================
-
 const MOTIVO_AUDITORIA = "Despacho confirmado desde el asistente (inspección y salida)";
-
 class ErrorNegocio extends Error {
     constructor(mensaje, status = 409) {
         super(mensaje);
         this.status = status;
     }
 }
-
 const falla = (mensaje, status) => {
     throw new ErrorNegocio(mensaje, status);
 };
-
 const compatible = (lineaPieza, linea) => lineaPieza === null || Number(lineaPieza) === Number(linea);
+
+/**
+ * Mensaje para el usuario de un error de integridad de PostgreSQL, sin
+ * exponer nombres de tablas, constraints ni columnas.
+ */
+const mensajeErrorIntegridad = (error) => {
+    if (error.code === "23503") {
+        return "Algún dato del despacho ya no existe o fue dado de baja (cámara, lote, montón o pieza del transporte). Actualiza la lista e inténtalo de nuevo. No se guardó nada.";
+    }
+    // 23514 · CHECK
+    return "Algún dato del despacho no cumple las reglas de la base de datos (cantidades, tarimas o inspección). Revisa la captura e inténtalo de nuevo. No se guardó nada.";
+};
 
 // ---- Resolver piezas (existente o alta rápida) ----
 const resolverOperador = async (c, op, idLinea) => {
@@ -79,7 +92,6 @@ const resolverOperador = async (c, op, idLinea) => {
     if (dup) falla(`El celular ${op.nuevo.celular} ya pertenece al operador ${dup.nombre}: elígelo de la lista`);
     return { pieza: await m.crearOperador(c, { id_linea_fletera: idLinea, ...op.nuevo }), nuevo: true };
 };
-
 const resolverTracto = async (c, tr, idLinea) => {
     if (tr.id) {
         const x = await m.getTracto(c, tr.id);
@@ -92,7 +104,6 @@ const resolverTracto = async (c, tr, idLinea) => {
     if (dup) falla(`Las placas ${dup.placas} ya están registradas como tractocamión: elígelo de la lista`);
     return { pieza: await m.crearTracto(c, { id_linea_fletera: idLinea, ...tr.nuevo }), nuevo: true };
 };
-
 const resolverCaja = async (c, cj, idLinea, n) => {
     if (cj.id) {
         const k = await m.getCaja(c, cj.id);
@@ -105,7 +116,6 @@ const resolverCaja = async (c, cj, idLinea, n) => {
     if (dup) falla(`Las placas ${dup.placas} ya están registradas como caja: elígela de la lista`);
     return { pieza: await m.crearCaja(c, { id_linea_fletera: idLinea, ...cj.nuevo }), nuevo: true };
 };
-
 // ----------------------------------------------------------------------------
 // GET /api/preenfrio/despachos/tarimas?id_cc=3&todos=1
 // ----------------------------------------------------------------------------
@@ -118,14 +128,12 @@ const getTarimas = async (req, res) => {
             return res.status(400).json({ error: "Indica el cliente/CEDIS (id_cc)" });
         }
         const todos = req.query.todos === "1" || req.query.todos === "true";
-
         const [filas, sinBloque, granel, directo] = await Promise.all([
             t.getTarimasDisponibles(idCc, todos, req.camaras),
             t.getSinBloque(idCc, req.camaras),
             t.getGranelDisponible(idCc, todos, req.camaras),
             t.getDirectoDisponible(idCc, todos)
         ]);
-
         const bloques = new Map();
         for (const f of filas) {
             const lotes = f.lotes ?? [];
@@ -151,14 +159,12 @@ const getTarimas = async (req, res) => {
             });
             bloques.set(f.id_bloque, b);
         }
-
         res.status(200).json({ bloques: [...bloques.values()], sin_bloque: sinBloque, granel, directo });
     } catch (error) {
         console.error("Error al obtener las tarimas:", error);
         res.status(500).json({ error: "Error al obtener la fruta disponible" });
     }
 };
-
 // GET /api/preenfrio/despachos/clientes-directo
 // Destinos con fruta directa pendiente: se suman a los de cámara en el paso 1.
 const getClientesDirecto = async (req, res) => {
@@ -169,7 +175,6 @@ const getClientesDirecto = async (req, res) => {
         res.status(500).json({ error: "Error al obtener los destinos con fruta directa" });
     }
 };
-
 // ----------------------------------------------------------------------------
 // Reparte cajas y tarimas sobre los montones, los más antiguos primero
 // ----------------------------------------------------------------------------
@@ -191,7 +196,6 @@ const repartir = (montones, cajas, tarimas) => {
     }
     return { propias, faltanTarimas: restaTar };
 };
-
 // ----------------------------------------------------------------------------
 // Tarimas → líneas de picking por montón
 // ----------------------------------------------------------------------------
@@ -215,7 +219,6 @@ const armarLineas = async (client, tarimas) => {
             porLote.set(k, a);
         });
     }
-
     const lineas = [];
     for (const l of porLote.values()) {
         const montones = await t.getOcupacionesLote(client, l.id_camara, l.id_produccion);
@@ -236,7 +239,6 @@ const armarLineas = async (client, tarimas) => {
     }
     return lineas;
 };
-
 // ----------------------------------------------------------------------------
 // POST /api/preenfrio/despachos/completo
 // ----------------------------------------------------------------------------
@@ -254,7 +256,6 @@ const crearDespachoCompleto = async (req, res) => {
         console.error("Error al verificar evidencias:", error);
         return res.status(500).json({ error: "Error al verificar las evidencias. No se guardó nada." });
     }
-
     let client;
     let transaccionAbierta = false;
     let commitSolicitado = false;
@@ -270,14 +271,11 @@ const crearDespachoCompleto = async (req, res) => {
             `SELECT set_config('app.id_usuario', $1, true), set_config('app.motivo', $2, true)`,
             [String(req.id_usuario), MOTIVO_AUDITORIA]
         );
-
         // ---- Destino ----
         const cedis = await m.getCedis(client, d.id_cc);
         if (!cedis) falla("El cliente/CEDIS indicado no existe");
         if (Number(cedis.estado) !== 1) falla(`El destino ${cedis.acronimo} está dado de baja`);
-
         const deOtroCliente = [];
-
         // ---- Tarimas de cámara (antes que nada: si no están, no se da de alta nada) ----
         const tarimas = d.id_tarimas.length ? await t.bloquearTarimas(client, d.id_tarimas) : [];
         if (tarimas.length !== d.id_tarimas.length) falla("Alguna tarima ya no existe: actualiza la lista");
@@ -292,7 +290,6 @@ const crearDespachoCompleto = async (req, res) => {
             }
         }
         const lineasPicking = await armarLineas(client, tarimas);
-
         // ---- Fruta a granel (recibida, sin bloque): validación de cliente y estado ----
         const granel = d.lineas_granel;
         const infoGranel = granel.length
@@ -309,7 +306,6 @@ const crearDespachoCompleto = async (req, res) => {
                 deOtroCliente.push({ codigo_lote: p.codigo_lote, cliente: p.cliente, cedis: p.cedis, tarima: "a granel" });
             }
         }
-
         // ---- Fruta directa de finca ----
         const directas = d.lineas_directas.length
             ? await t.bloquearDirectas(client, d.lineas_directas.map((l) => l.id_produccion))
@@ -328,17 +324,14 @@ const crearDespachoCompleto = async (req, res) => {
                 deOtroCliente.push({ codigo_lote: p.codigo_lote, cliente: p.cliente, cedis: p.cedis, tarima: "directo de finca" });
             }
         }
-
         if (deOtroCliente.length && !d.confirmar_reasignacion) {
             falla(`Llevas fruta planeada para otro cliente (${deOtroCliente.length} lote(s)). Confirma la reasignación para despacharla.`);
         }
-
         // ---- Línea y piezas ----
         const tr = d.transporte;
         const linea = await m.getLinea(client, tr.id_linea_fletera);
         if (!linea) falla("La línea fletera indicada no existe");
         if (Number(linea.estado) !== 1) falla(`La línea fletera ${linea.razon_social} está dada de baja`);
-
         const altas = [];
         const operador = await resolverOperador(client, tr.operador, linea.id_linea_fletera);
         if (operador.nuevo) altas.push(`operador ${operador.pieza.nombre}`);
@@ -353,7 +346,6 @@ const crearDespachoCompleto = async (req, res) => {
         if (cajas.length === 2 && cajas[0].id_caja_refrigerada === cajas[1].id_caja_refrigerada) {
             falla("En una unidad full las dos cajas deben ser distintas");
         }
-
         // ---- Servicio de transporte ----
         const combinacion = {
             id_linea_fletera: linea.id_linea_fletera,
@@ -366,18 +358,15 @@ const crearDespachoCompleto = async (req, res) => {
         let transporte = await m.buscarTransporte(client, combinacion);
         if (transporte && Number(transporte.estado) !== 1) await m.reactivarTransporte(client, transporte.id_transporte);
         if (!transporte) transporte = await m.crearTransporte(client, combinacion);
-
         // ---- Documento ----
         const despacho = await m.crearDespacho(client, { ...d, id_transporte: transporte.id_transporte });
         referencia = despacho;
-
         // ---- Inspección de las cajas (aplica a toda la fruta) ----
         await m.registrarInspeccion(client, despacho.id_despacho, {
             caja1: d.inspeccion[0],
             caja2: tr.tipo_unidad === 2 ? d.inspeccion[1] : null,
             id_usuario: req.id_usuario
         });
-
         // ---- Picking de tarimas (los triggers descuentan las cámaras) ----
         for (const l of lineasPicking) {
             await m.agregarLinea(client, {
@@ -389,11 +378,9 @@ const crearDespachoCompleto = async (req, res) => {
                 cantidad_cajas: l.cajas
             });
         }
-
         // ---- Las tarimas salen de su bloque (antes del granel: no contar doble) ----
         await t.retirarTarimas(client, d.id_tarimas, despacho.id_despacho);
         const desarmados = await t.cerrarBloquesVacios(client, [...new Set(tarimas.map((x) => x.id_bloque))]);
-
         // ---- A granel: lo que NO está armado en bloques, montones más antiguos primero ----
         for (const l of granel) {
             const p = granelPorId.get(l.id_produccion);
@@ -422,7 +409,6 @@ const crearDespachoCompleto = async (req, res) => {
                 });
             }
         }
-
         // ---- Líneas directas (sin cámara) ----
         for (const l of d.lineas_directas) {
             await t.agregarLineaDirecta(client, {
@@ -432,7 +418,6 @@ const crearDespachoCompleto = async (req, res) => {
                 cantidad_cajas: l.cantidad_cajas
             });
         }
-
         // ---- Evidencias (inocuidad por caja y carga) ----
         const drive = idBiblioteca();
         for (const ev of evidencias) {
@@ -454,7 +439,6 @@ const crearDespachoCompleto = async (req, res) => {
                 id_usuario: req.id_usuario
             });
         }
-
         // ---- Auditoría de reasignación y cierre ----
         if (deOtroCliente.length) {
             await m.insertarAuditoria(client, {
@@ -467,7 +451,6 @@ const crearDespachoCompleto = async (req, res) => {
                 id_usuario: req.id_usuario
             });
         }
-
         await m.cerrar(client, despacho.id_despacho, deOtroCliente.length > 0);
         // Leer desde el mismo cliente, antes de confirmar. Si falla, aún
         // podemos revertir toda la operación; no depende de otra conexión.
@@ -487,13 +470,11 @@ const crearDespachoCompleto = async (req, res) => {
             avisos.push(`${d.lineas_directas.length} lote(s) directo de finca: ${cj} cajas.`);
         }
         avisos.push(`${evidencias.length} evidencia(s) guardada(s): inocuidad y carga.`);
-
         respuesta = {
             mensaje: `Despacho ${completo.folio_despacho} confirmado: ${completo.cantidad_tarimas} tarimas y ${completo.cantidad_cajas} cajas salieron a ${completo.cliente} · ${completo.cedis}`,
             despacho: completo,
             avisos
         };
-
         commitSolicitado = true;
         const resultadoCommit = await client.query("COMMIT");
         if (resultadoCommit.command !== "COMMIT") {
@@ -535,7 +516,15 @@ const crearDespachoCompleto = async (req, res) => {
         if (error instanceof ErrorNegocio) {
             return res.status(error.status).json({ error: `${error.message}. No se guardó nada.` });
         }
-        console.error("Error al confirmar el despacho:", error);
+        // El detalle completo (constraint, tabla, columna) queda solo en el log.
+        console.error("Error al confirmar el despacho:", {
+            codigo: error.code,
+            constraint: error.constraint,
+            tabla: error.table,
+            columna: error.column,
+            detalle: error.detail,
+            mensaje: error.message
+        });
         if (error.code === "P0001") return res.status(409).json({ error: `${error.message}. No se guardó nada.` });
         if (error.code === "23505" && ["evidencias_archivos_pkey", "evidencias_archivos_token_carga_id_key"].includes(error.constraint)) {
             return res.status(409).json({ error: "Una evidencia ya está registrada. Consulta el historial del despacho antes de repetirlo. No se guardó este intento." });
@@ -543,7 +532,7 @@ const crearDespachoCompleto = async (req, res) => {
         if (error.code === "23505")
             return res.status(409).json({ error: "Alguno de los datos nuevos ya existe (celular o placas). Actualiza y elígelo de la lista. No se guardó nada." });
         if (error.code === "23503" || error.code === "23514")
-            return res.status(409).json({ error: `La BD rechazó el despacho: ${error.message}. No se guardó nada.` });
+            return res.status(409).json({ error: mensajeErrorIntegridad(error) });
         return res.status(500).json({ error: "Error al confirmar el despacho. No se guardó nada." });
     } finally {
         if (client) client.release(errorCliente);
@@ -551,5 +540,4 @@ const crearDespachoCompleto = async (req, res) => {
     // La respuesta HTTP queda fuera del bloque que gestiona el rollback.
     return res.status(201).json(respuesta);
 };
-
 export const despachoCompletoController = { getTarimas, getClientesDirecto, crearDespachoCompleto };
