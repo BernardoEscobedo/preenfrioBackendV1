@@ -5,13 +5,22 @@ import { conContextoAuditoria } from "../utils/auditoriaContexto.js";
 // USUARIOS
 // ============================================================================
 // Cuentas de acceso. Cada una pertenece a un empleado (de ahí sale el
-// nombre real) y tiene un rol que define qué módulos ve.
+// nombre real) y tiene un rol que hoy es SOLO EL PUESTO que se muestra.
 //
-// ZONA DE TRABAJO — se maneja APARTE (§ Zona de trabajo). usuarios_camaras
-// conserva el histórico con fecha_fin.
+// v4 · ACCESOS POR USUARIO
+//   Lo que ve y hace cada cuenta lo asigna el admin en el modal de Permisos
+//   (/api/preenfrio/permisos/usuarios/:id):
+//     usuarios.es_admin    acceso a todo
+//     usuarios_zonas       zonas donde trabaja
+//     usuarios_camaras     cámaras (histórico con fecha_fin)
+//     usuarios_permisos    módulos y acciones
+//   Se retira la "zona de trabajo" de este módulo: ahí solo se asignaban
+//   cámaras, sin zonas, y el usuario podía quedar sin ver nada.
 //
-// ZONA (v3): la del empleado, del catálogo zonas (empleados.id_zona). Se
-// devuelve id_zona y, como "zona", su nombre (CHIAPAS / COLIMA / TABASCO).
+//   alcance_total se conserva por compatibilidad y ahora es = es_admin.
+//
+// ZONA DEL EMPLEADO (empleados.id_zona): solo informativa, dónde trabaja la
+// persona. NO decide qué ve.
 //
 // SOBRE EL HASH
 //   password_hash NUNCA se devuelve en las consultas de lectura. Solo el
@@ -20,6 +29,11 @@ import { conContextoAuditoria } from "../utils/auditoriaContexto.js";
 // ESTADO DE LA CUENTA
 //   1 habilitada · 0 deshabilitada. verifyToken consulta esta columna en
 //   cada petición: el corte surte efecto al instante.
+//
+// ÚLTIMO ADMINISTRADOR
+//   Lo protege la BD (trg_candado_admin, sobre es_admin y estado). El
+//   controller revisa antes con contarAdminsActivos para dar un mensaje
+//   claro; el trigger cubre la carrera entre dos admins.
 //
 // v3.0 · HISTORIAL
 //   Cada habilitación o deshabilitación queda en historial_estados por
@@ -42,6 +56,8 @@ const SELECT_USUARIO = `
             WHEN 0 THEN 'Deshabilitada'
             ELSE 'Otro'
         END                 AS estado_texto,
+        u.es_admin,
+        u.es_admin          AS alcance_total,
         u.id_empleado,
         e.nombre            AS nombre_empleado,
         e.apellidos         AS apellidos_empleado,
@@ -50,10 +66,16 @@ const SELECT_USUARIO = `
         e.id_zona,
         z.nombre            AS zona,
         r.descripcion       AS rol_descripcion,
-        (SELECT COUNT(*) FROM usuarios_camaras uc
+        (SELECT COUNT(*)::INT
+           FROM usuarios_zonas uz
+           JOIN zonas zz ON zz.id_zona = uz.id_zona AND zz.estado = 1
+          WHERE uz.id_usuario = u.id_usuario
+        ) AS zonas_asignadas,
+        (SELECT COUNT(*)::INT
+           FROM usuarios_camaras uc
+           JOIN camaras c ON c.id_camara = uc.id_camara AND c.estado = 1
           WHERE uc.id_usuario = u.id_usuario AND uc.fecha_fin IS NULL
-        ) AS camaras_asignadas,
-        COALESCE((SELECT ro.alcance_total = 1 FROM roles ro WHERE ro.id_role = u.id_role), FALSE) AS alcance_total
+        ) AS camaras_asignadas
     FROM usuarios u
     JOIN roles     r ON r.id_role     = u.id_role
     JOIN empleados e ON e.id_empleado = u.id_empleado
@@ -64,10 +86,10 @@ const SELECT_USUARIO = `
 // CONSULTAS
 // ---------------------------------------------------------
 
-// Las deshabilitadas salen al final
+// Las deshabilitadas salen al final; los admins primero.
 const getUsuarios = async () => {
     const result = await db.query(
-        `${SELECT_USUARIO} ORDER BY u.estado DESC, u.id_role, u.usuario`
+        `${SELECT_USUARIO} ORDER BY u.estado DESC, u.es_admin DESC, u.usuario`
     );
     return result.rows;
 };
@@ -93,8 +115,8 @@ const existeUsuario = async (usuario, id_excluir = null) => {
     return result.rows.length > 0;
 };
 
-// Cuentas HABILITADAS cuyo rol no ve todas las cámaras (supervisor,
-// operativo y coordinadores de transporte) y no tienen zona: no verán nada.
+// Cuentas HABILITADAS que no son admin y no tienen zona o no tienen cámara
+// activa asignada: no ven datos. (GET /usuarios/sincamaras)
 const getSinCamaras = async () => {
     const result = await db.query(
         `
@@ -104,24 +126,33 @@ const getSinCamaras = async () => {
         FROM usuarios u
         JOIN roles     r ON r.id_role     = u.id_role
         JOIN empleados e ON e.id_empleado = u.id_empleado
-        LEFT JOIN usuarios_camaras uc
-               ON uc.id_usuario = u.id_usuario AND uc.fecha_fin IS NULL
-        WHERE COALESCE(r.alcance_total, 0) = 0
-          AND u.estado = 1
-          AND uc.id_usuario IS NULL
+        WHERE u.estado = 1
+          AND NOT u.es_admin
+          AND (
+                NOT EXISTS (
+                    SELECT 1 FROM usuarios_zonas uz
+                    JOIN zonas z ON z.id_zona = uz.id_zona AND z.estado = 1
+                    WHERE uz.id_usuario = u.id_usuario
+                )
+             OR NOT EXISTS (
+                    SELECT 1 FROM usuarios_camaras uc
+                    JOIN camaras c ON c.id_camara = uc.id_camara AND c.estado = 1
+                    WHERE uc.id_usuario = u.id_usuario AND uc.fecha_fin IS NULL
+                )
+          )
         ORDER BY u.usuario
         `
     );
     return result.rows;
 };
 
-// Admins habilitados sin contar al indicado. Nunca dejar el sistema sin admin.
+// Admins habilitados (es_admin) sin contar al indicado.
 const contarAdminsActivos = async (id_excluir = null) => {
     const result = await db.query(
         `
         SELECT COUNT(*)::INT AS total
         FROM usuarios
-        WHERE id_role = 1
+        WHERE es_admin
           AND estado = 1
           AND ($1::INT IS NULL OR id_usuario <> $1)
         `,
@@ -144,6 +175,7 @@ const getEstadoEmpleado = async (id_empleado) => {
 // ---------------------------------------------------------
 // ALTA Y EDICIÓN
 // ---------------------------------------------------------
+// es_admin NO se toca aquí: lo asigna el modal de Permisos.
 
 const createUsuario = async ({ usuario, password_hash, id_empleado, id_role }) => {
     const result = await db.query(
@@ -213,107 +245,8 @@ const deleteUsuario = async (id_usuario) => {
 };
 
 // ---------------------------------------------------------
-// ZONA DE TRABAJO (usuarios_camaras)
+// ROLES (catálogo de solo lectura: el puesto)
 // ---------------------------------------------------------
-
-const getZonaTrabajo = async (id_usuario) => {
-    const result = await db.query(
-        `
-        SELECT
-            uc.id_usuario_camara,
-            uc.id_usuario,
-            uc.id_camara,
-            c.nombre_camara,
-            c.tipo_camara,
-            c.ubicacion,
-            c.estado AS camara_estado,
-            uc.fecha_asignacion,
-            uc.fecha_fin,
-            CASE WHEN uc.fecha_fin IS NULL THEN TRUE ELSE FALSE END AS vigente
-        FROM usuarios_camaras uc
-        JOIN camaras c ON c.id_camara = uc.id_camara
-        WHERE uc.id_usuario = $1
-        ORDER BY uc.fecha_fin NULLS FIRST, c.tipo_camara, c.nombre_camara
-        `,
-        [id_usuario]
-    );
-    return result.rows;
-};
-
-// ON CONFLICT se apoya en uq_usuario_camara_activa
-const asignarCamara = async (id_usuario, id_camara) => {
-    const result = await db.query(
-        `
-        INSERT INTO usuarios_camaras (id_usuario, id_camara)
-        VALUES ($1, $2)
-        ON CONFLICT DO NOTHING
-        RETURNING *
-        `,
-        [id_usuario, id_camara]
-    );
-    return result.rows[0] ?? null;
-};
-
-// Cierra la asignación (fecha_fin), no la borra.
-const quitarCamara = async (id_usuario, id_camara) => {
-    const result = await db.query(
-        `
-        UPDATE usuarios_camaras
-        SET fecha_fin = CURRENT_TIMESTAMP
-        WHERE id_usuario = $1
-          AND id_camara = $2
-          AND fecha_fin IS NULL
-        RETURNING *
-        `,
-        [id_usuario, id_camara]
-    );
-    return result.rows[0];
-};
-
-// Reemplaza la zona completa en una transacción.
-const reemplazarZonaTrabajo = async (id_usuario, camaras = []) => {
-    const client = await db.connect();
-    try {
-        await client.query("BEGIN");
-
-        const ids = camaras.map(Number).filter((n) => !isNaN(n));
-
-        await client.query(
-            `
-            UPDATE usuarios_camaras
-            SET fecha_fin = CURRENT_TIMESTAMP
-            WHERE id_usuario = $1
-              AND fecha_fin IS NULL
-              AND NOT (id_camara = ANY($2::INT[]))
-            `,
-            [id_usuario, ids]
-        );
-
-        for (const id_camara of ids) {
-            await client.query(
-                `
-                INSERT INTO usuarios_camaras (id_usuario, id_camara)
-                VALUES ($1, $2)
-                ON CONFLICT DO NOTHING
-                `,
-                [id_usuario, id_camara]
-            );
-        }
-
-        await client.query("COMMIT");
-        return await getZonaTrabajo(id_usuario);
-    } catch (error) {
-        await client.query("ROLLBACK");
-        throw error;
-    } finally {
-        client.release();
-    }
-};
-
-// ---------------------------------------------------------
-// ROLES (catálogo de solo lectura)
-// ---------------------------------------------------------
-
 const getRoles = async () => {
     const result = await db.query(`SELECT * FROM roles ORDER BY id_role`);
     return result.rows;
@@ -331,10 +264,6 @@ const usuariosModel = {
     setEstado,
     resetPassword,
     deleteUsuario,
-    getZonaTrabajo,
-    asignarCamara,
-    quitarCamara,
-    reemplazarZonaTrabajo,
     getRoles
 };
 

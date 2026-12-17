@@ -1,10 +1,22 @@
 import bcrypt from "bcrypt";
 import usuariosModel from "../models/usuarios.model.js";
+import { errorPassword } from "../middlewares/usuarios.middleware.js";
 
 // ============================================================================
 // USUARIOS
 // ============================================================================
 // Módulo reservado al administrador.
+//
+// v4 · ACCESOS POR USUARIO
+//   El rol es solo el PUESTO que se muestra. Quién es administrador lo dice
+//   usuarios.es_admin, y las zonas, cámaras, módulos y acciones se asignan
+//   en el modal de Permisos (/api/preenfrio/permisos/usuarios/:id).
+//   Se retira la "zona de trabajo" de este módulo.
+//
+// ÚLTIMO ADMINISTRADOR
+//   Se revisa aquí (mensaje claro) y lo garantiza la BD con
+//   trg_candado_admin. Si el trigger lo frena (P0001), se responde 409 con
+//   su mensaje en vez de un 500.
 //
 // DESHABILITAR ES LA VÍA NORMAL DE BAJA
 //   Corta el acceso en la siguiente petición (verifyToken valida contra la
@@ -16,6 +28,17 @@ import usuariosModel from "../models/usuarios.model.js";
 // ============================================================================
 
 const SALT_ROUNDS = 10;
+
+const AVISO_SIN_ACCESOS =
+    "Asígnale sus permisos (botón del candado): zonas, cámaras, módulos y acciones. Sin ellos no verá ningún dato.";
+
+/** Cuenta que no es admin y le falta zona o cámara: no ve datos. */
+const sinAccesos = (u) =>
+    !u.es_admin && (Number(u.zonas_asignadas) === 0 || Number(u.camaras_asignadas) === 0);
+
+/** Error del trigger trg_candado_admin (último admin activo). */
+const esCandadoAdmin = (error) =>
+    error?.code === "P0001" && /último administrador activo/i.test(error.message ?? "");
 
 // ---------------------------------------------------------
 // CONSULTAS
@@ -34,11 +57,9 @@ const getUsuarios = async (req, res) => {
 const getUsuarioById = async (req, res) => {
     try {
         const usuario = await usuariosModel.getUsuarioById(req.params.id);
-
         if (!usuario) {
             return res.status(404).json({ error: "Usuario no encontrado" });
         }
-
         res.status(200).json(usuario);
     } catch (error) {
         console.error("Error al obtener usuario:", error);
@@ -56,12 +77,13 @@ const getRoles = async (req, res) => {
     }
 };
 
+// Cuentas habilitadas sin admin y sin zona o sin cámara asignada
 const getSinCamaras = async (req, res) => {
     try {
         const usuarios = await usuariosModel.getSinCamaras();
         res.status(200).json(usuarios);
     } catch (error) {
-        console.error("Error al obtener usuarios sin cámaras:", error);
+        console.error("Error al obtener usuarios sin accesos:", error);
         res.status(500).json({ error: "Error al obtener los usuarios" });
     }
 };
@@ -81,11 +103,9 @@ const createUsuario = async (req, res) => {
         }
 
         const empleado = await usuariosModel.getEstadoEmpleado(Number(id_empleado));
-
         if (!empleado) {
             return res.status(409).json({ error: "El empleado indicado no existe" });
         }
-
         // Una cuenta nueva para alguien dado de baja sería un acceso abierto
         // para quien ya no trabaja aquí.
         if (Number(empleado.estado) === 0) {
@@ -105,39 +125,33 @@ const createUsuario = async (req, res) => {
 
         const completo = await usuariosModel.getUsuarioById(nuevo.id_usuario);
 
-        const avisos = [];
-
-        // Todo rol sin alcance total (supervisor, operativo, coordinadores de
-        // transporte) necesita cámaras asignadas para ver datos.
-        if (completo && !completo.alcance_total) {
-            avisos.push("Asigna su zona de trabajo: sin cámaras asignadas no verá ningún dato.");
-        }
+        // Una cuenta nueva nace sin accesos: es_admin = false y sin
+        // zonas, cámaras ni permisos.
+        const avisos = completo && sinAccesos(completo) ? [AVISO_SIN_ACCESOS] : [];
 
         res.status(201).json({ usuario: completo, avisos });
     } catch (error) {
         console.error("Error al crear usuario:", error);
-
         if (error.code === "23505") {
             return res.status(409).json({ error: "Ese nombre de usuario ya existe" });
         }
-
         if (error.code === "23503") {
             return res.status(409).json({
                 error: "El empleado o el rol indicados no existen"
             });
         }
-
         res.status(500).json({ error: "Error al crear el usuario" });
     }
 };
 
+// Cambia nombre de cuenta, empleado y puesto. No toca accesos: el puesto
+// ya no da ni quita permisos, así que aquí no hay candado de admin.
 const updateUsuario = async (req, res) => {
     try {
         const { id } = req.params;
         const { usuario, id_empleado, id_role } = req.body;
 
         const existente = await usuariosModel.getUsuarioById(id);
-
         if (!existente) {
             return res.status(404).json({ error: "Usuario no encontrado" });
         }
@@ -148,19 +162,6 @@ const updateUsuario = async (req, res) => {
             });
         }
 
-        const dejaDeSerAdmin =
-            Number(existente.id_role) === 1 && Number(id_role) !== 1;
-
-        if (dejaDeSerAdmin && Number(existente.estado) === 1) {
-            const otrosAdmins = await usuariosModel.contarAdminsActivos(Number(id));
-
-            if (otrosAdmins === 0) {
-                return res.status(409).json({
-                    error: "No puedes quitarle el rol de administrador: es el único admin activo del sistema."
-                });
-            }
-        }
-
         await usuariosModel.updateUsuario(id, {
             usuario,
             id_empleado: Number(id_empleado),
@@ -169,29 +170,23 @@ const updateUsuario = async (req, res) => {
 
         const completo = await usuariosModel.getUsuarioById(id);
         const cambioRol = Number(existente.id_role) !== Number(id_role);
-        const quedaSinZona =
-            cambioRol && !completo.alcance_total && Number(completo.camaras_asignadas) === 0;
 
         res.status(200).json({
             ...completo,
             aviso: cambioRol
-                ? "El nuevo rol aplica desde la siguiente acción del usuario, sin que tenga que volver a iniciar sesión." +
-                  (quedaSinZona ? " Este rol solo ve sus cámaras: asígnale su zona de trabajo." : "")
+                ? "El puesto se actualizó. Sus accesos no cambian: se administran en Permisos."
                 : null
         });
     } catch (error) {
         console.error("Error al actualizar usuario:", error);
-
         if (error.code === "23505") {
             return res.status(409).json({ error: "Ese nombre de usuario ya existe" });
         }
-
         if (error.code === "23503") {
             return res.status(409).json({
                 error: "El empleado o el rol indicados no existen"
             });
         }
-
         res.status(500).json({ error: "Error al actualizar el usuario" });
     }
 };
@@ -208,20 +203,17 @@ const deshabilitarUsuario = async (req, res) => {
         }
 
         const existente = await usuariosModel.getUsuarioById(id);
-
         if (!existente) {
             return res.status(404).json({ error: "Usuario no encontrado" });
         }
-
         if (Number(existente.estado) === 0) {
             return res.status(409).json({
                 error: "La cuenta ya está deshabilitada"
             });
         }
 
-        if (Number(existente.id_role) === 1) {
+        if (existente.es_admin) {
             const otrosAdmins = await usuariosModel.contarAdminsActivos(Number(id));
-
             if (otrosAdmins === 0) {
                 return res.status(409).json({
                     error: "No puedes deshabilitar al único administrador activo del sistema."
@@ -240,6 +232,9 @@ const deshabilitarUsuario = async (req, res) => {
         });
     } catch (error) {
         console.error("Error al deshabilitar usuario:", error);
+        if (esCandadoAdmin(error)) {
+            return res.status(409).json({ error: error.message });
+        }
         res.status(500).json({ error: "Error al deshabilitar el usuario" });
     }
 };
@@ -250,11 +245,9 @@ const habilitarUsuario = async (req, res) => {
         const { id } = req.params;
 
         const existente = await usuariosModel.getUsuarioById(id);
-
         if (!existente) {
             return res.status(404).json({ error: "Usuario no encontrado" });
         }
-
         if (Number(existente.estado) === 1) {
             return res.status(409).json({
                 error: "La cuenta ya está habilitada"
@@ -273,16 +266,10 @@ const habilitarUsuario = async (req, res) => {
             motivo: req.body.motivo
         });
 
-        const sinZona =
-            !existente.alcance_total &&
-            Number(existente.camaras_asignadas) === 0;
-
         res.status(200).json({
             mensaje: `Cuenta "${cuenta.usuario}" habilitada.`,
             usuario: cuenta,
-            aviso: sinZona
-                ? "No tiene cámaras asignadas: no verá ningún dato hasta que le asignes su zona de trabajo."
-                : null
+            aviso: sinAccesos(existente) ? AVISO_SIN_ACCESOS : null
         });
     } catch (error) {
         console.error("Error al habilitar usuario:", error);
@@ -290,15 +277,17 @@ const habilitarUsuario = async (req, res) => {
     }
 };
 
+// PATCH /api/preenfrio/usuarios/resetpassword/:id
+// La regla la valida validarResetPassword en la ruta; se repite aquí por si
+// alguien conecta el controller sin el middleware.
 const resetPassword = async (req, res) => {
     try {
         const { id } = req.params;
-        const { password } = req.body;
+        const { password } = req.body ?? {};
 
-        if (!password || String(password).length < 6) {
-            return res.status(400).json({
-                error: "La contraseña debe tener al menos 6 caracteres"
-            });
+        const errorPass = errorPassword(password);
+        if (errorPass) {
+            return res.status(400).json({ error: errorPass });
         }
 
         const password_hash = await bcrypt.hash(password, SALT_ROUNDS);
@@ -329,14 +318,12 @@ const deleteUsuario = async (req, res) => {
         }
 
         const existente = await usuariosModel.getUsuarioById(id);
-
         if (!existente) {
             return res.status(404).json({ error: "Usuario no encontrado" });
         }
 
-        if (Number(existente.id_role) === 1 && Number(existente.estado) === 1) {
+        if (existente.es_admin && Number(existente.estado) === 1) {
             const otrosAdmins = await usuariosModel.contarAdminsActivos(Number(id));
-
             if (otrosAdmins === 0) {
                 return res.status(409).json({
                     error: "No puedes eliminar al único administrador activo del sistema."
@@ -352,152 +339,15 @@ const deleteUsuario = async (req, res) => {
         });
     } catch (error) {
         console.error("Error al eliminar usuario:", error);
-
+        if (esCandadoAdmin(error)) {
+            return res.status(409).json({ error: error.message });
+        }
         if (error.code === "23503") {
             return res.status(409).json({
                 error: "No se puede eliminar: la cuenta ya tiene registros (recepciones, movimientos, evidencias o historial). Deshabilítala: pierde el acceso y el histórico se conserva."
             });
         }
-
         res.status(500).json({ error: "Error al eliminar el usuario" });
-    }
-};
-
-// ---------------------------------------------------------
-// ZONA DE TRABAJO
-// ---------------------------------------------------------
-
-const getZonaTrabajo = async (req, res) => {
-    try {
-        const { id } = req.params;
-        const usuario = await usuariosModel.getUsuarioById(id);
-
-        if (!usuario) {
-            return res.status(404).json({ error: "Usuario no encontrado" });
-        }
-
-        const zona = await usuariosModel.getZonaTrabajo(id);
-
-        res.status(200).json({
-            usuario: {
-                id_usuario: usuario.id_usuario,
-                usuario: usuario.usuario,
-                rol: usuario.rol,
-                id_role: usuario.id_role,
-                estado: usuario.estado,
-                nombre_empleado: usuario.nombre_empleado,
-                apellidos_empleado: usuario.apellidos_empleado,
-                alcance_total: usuario.alcance_total
-            },
-            nota: usuario.alcance_total
-                ? "Este rol ve todas las cámaras: no necesita asignaciones."
-                : null,
-            camaras: zona
-        });
-    } catch (error) {
-        console.error("Error al obtener la zona de trabajo:", error);
-        res.status(500).json({ error: "Error al obtener la zona de trabajo" });
-    }
-};
-
-const guardarZonaTrabajo = async (req, res) => {
-    try {
-        const { id } = req.params;
-        const { camaras } = req.body;
-
-        if (!Array.isArray(camaras)) {
-            return res.status(400).json({
-                error: 'El campo "camaras" debe ser un arreglo de ids'
-            });
-        }
-
-        const usuario = await usuariosModel.getUsuarioById(id);
-
-        if (!usuario) {
-            return res.status(404).json({ error: "Usuario no encontrado" });
-        }
-
-        const zona = await usuariosModel.reemplazarZonaTrabajo(id, camaras);
-        const vigentes = zona.filter((z) => z.vigente);
-        const deBaja = vigentes.filter((z) => Number(z.camara_estado) === 0);
-
-        res.status(200).json({
-            mensaje: vigentes.length > 0
-                ? `Zona de trabajo actualizada: ${vigentes.length} cámara(s)`
-                : "Zona de trabajo vacía: este usuario no verá ningún dato",
-            avisos: deBaja.length > 0
-                ? [`${deBaja.map((z) => z.nombre_camara).join(", ")} está(n) dada(s) de baja: no la(s) verá hasta que se reactive(n).`]
-                : [],
-            camaras: zona
-        });
-    } catch (error) {
-        console.error("Error al guardar la zona de trabajo:", error);
-
-        if (error.code === "23503") {
-            return res.status(409).json({
-                error: "Alguna de las cámaras indicadas no existe"
-            });
-        }
-
-        res.status(500).json({ error: "Error al guardar la zona de trabajo" });
-    }
-};
-
-const asignarCamara = async (req, res) => {
-    try {
-        const { id } = req.params;
-        const { id_camara } = req.body;
-
-        if (!id_camara || isNaN(Number(id_camara))) {
-            return res.status(400).json({
-                error: 'El campo "id_camara" es obligatorio y debe ser numérico'
-            });
-        }
-
-        const asignada = await usuariosModel.asignarCamara(id, Number(id_camara));
-
-        if (!asignada) {
-            return res.status(200).json({
-                mensaje: "Esa cámara ya estaba asignada a este usuario"
-            });
-        }
-
-        res.status(201).json({
-            mensaje: "Cámara asignada correctamente",
-            asignacion: asignada
-        });
-    } catch (error) {
-        console.error("Error al asignar la cámara:", error);
-
-        if (error.code === "23503") {
-            return res.status(409).json({
-                error: "El usuario o la cámara indicados no existen"
-            });
-        }
-
-        res.status(500).json({ error: "Error al asignar la cámara" });
-    }
-};
-
-const quitarCamara = async (req, res) => {
-    try {
-        const { id, id_camara } = req.params;
-
-        const quitada = await usuariosModel.quitarCamara(id, Number(id_camara));
-
-        if (!quitada) {
-            return res.status(404).json({
-                error: "Ese usuario no tiene esa cámara asignada"
-            });
-        }
-
-        res.status(200).json({
-            mensaje: "Asignación dada de baja",
-            asignacion: quitada
-        });
-    } catch (error) {
-        console.error("Error al quitar la cámara:", error);
-        res.status(500).json({ error: "Error al quitar la cámara" });
     }
 };
 
@@ -511,9 +361,5 @@ export const usuariosController = {
     deshabilitarUsuario,
     habilitarUsuario,
     resetPassword,
-    deleteUsuario,
-    getZonaTrabajo,
-    guardarZonaTrabajo,
-    asignarCamara,
-    quitarCamara
+    deleteUsuario
 };
