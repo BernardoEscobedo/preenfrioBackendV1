@@ -9,6 +9,14 @@ import { firmarToken } from "../middlewares/jwt.middleware.js";
 //   El login responde lo mismo para "usuario inexistente" y "contraseña
 //   incorrecta". Distinguirlos le confirmaría a un atacante qué cuentas
 //   existen, y no le aporta nada al usuario legítimo.
+//
+// v4 · ACCESOS POR USUARIO
+//   El rol ya no da permisos: solo es el puesto que se muestra. Quién ve
+//   todo lo decide usuarios.es_admin; lo demás (zonas, cámaras, módulos y
+//   acciones) lo asigna el admin a cada usuario.
+//
+//   alcance_total se conserva por compatibilidad con el frontend y ahora
+//   es igual a es_admin. Antes salía de [1, 2, 8, 9].includes(id_role).
 // ============================================================================
 
 // Hash ficticio calculado una vez: reduce la diferencia de tiempo entre
@@ -16,8 +24,23 @@ import { firmarToken } from "../middlewares/jwt.middleware.js";
 const HASH_FICTICIO = bcrypt.hashSync("cuenta-ficticia-no-utilizable", 10);
 const MIN_PASSWORD = 15;
 const MAX_BYTES_BCRYPT = 72;
+
 const passwordEntradaValida = (valor) =>
     typeof valor === "string" && valor.length > 0 && Buffer.byteLength(valor, "utf8") <= 4096;
+
+/**
+ * Datos de acceso que acompañan a la cuenta. Lo deciden la BD
+ * (usuarios.es_admin, fn_zonas_usuario, fn_camaras_usuario), no el rol.
+ */
+const accesoDeCuenta = (cuenta) => {
+    const esAdmin = cuenta.es_admin === true;
+    return {
+        es_admin: esAdmin,
+        alcance_total: esAdmin,
+        zonas: (cuenta.zonas ?? []).map(Number),
+        camaras: (cuenta.camaras ?? []).map(Number)
+    };
+};
 
 // POST /api/preenfrio/auth/login
 const login = async (req, res) => {
@@ -41,7 +64,6 @@ const login = async (req, res) => {
         }
 
         const token = firmarToken(encontrado);
-        const camaras = encontrado.camaras ?? [];
 
         // El hash NUNCA sale del backend
         const { password_hash, ...datosUsuario } = encontrado;
@@ -51,14 +73,13 @@ const login = async (req, res) => {
             usuario: {
                 ...datosUsuario,
                 // Se manda con los dos nombres porque el frontend lee
-                // 'role' en unos lados e 'id_role' en otros.
+                // 'role' en unos lados e 'id_role' en otros. Es el puesto,
+                // no da permisos.
                 role: encontrado.id_role,
                 // El dashboard saluda con el nombre del empleado,
                 // no con el de la cuenta.
                 nombre_empleado: encontrado.nombre_empleado,
-                camaras,
-                // Distingue quién ve todas las plantas y quién solo la suya
-                alcance_total: [1, 2, 8, 9].includes(Number(encontrado.id_role))
+                ...accesoDeCuenta(encontrado)
             }
         });
     } catch (error) {
@@ -69,17 +90,18 @@ const login = async (req, res) => {
 
 // GET /api/preenfrio/auth/perfil
 // Refresca los datos de la sesión sin obligar a re-loguearse. Útil cuando
-// un admin cambia las cámaras asignadas y el cambio debe verse ya.
+// el admin cambia los accesos y el cambio debe verse ya.
 const getPerfil = async (req, res) => {
     try {
         const perfil = await authModel.getPerfil(req.id_usuario);
         if (!perfil) {
             return res.status(404).json({ error: "Usuario no encontrado" });
         }
+
         res.status(200).json({
             ...perfil,
             role: perfil.id_role,
-            alcance_total: [1, 2, 8, 9].includes(Number(perfil.id_role))
+            ...accesoDeCuenta(perfil)
         });
     } catch (error) {
         console.error("Error al obtener el perfil:", error);

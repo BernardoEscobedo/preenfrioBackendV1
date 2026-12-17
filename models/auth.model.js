@@ -3,31 +3,53 @@ import { db } from "../database/connection.database.js";
 // ============================================================================
 // AUTENTICACIÓN
 // ============================================================================
-// El login necesita más que las credenciales: trae el rol (para permisos),
-// el nombre del empleado (para el saludo del dashboard) y las cámaras
-// asignadas (para que el frontend sepa qué mostrar).
+// El login necesita más que las credenciales: trae los datos de la cuenta,
+// el nombre del empleado (para el saludo del dashboard), si es
+// administrador, y las zonas y cámaras asignadas (para que el frontend sepa
+// qué mostrar).
 //
 // Todo en una sola consulta: si el login hiciera tres viajes a la BD, el
 // arranque de sesión se sentiría lento sin necesidad.
 //
 // v2.2 · CUENTAS DESHABILITADAS
-//   usuarios ya tiene columna 'estado'. buscarPorUsuario ahora exige
-//   estado = 1: una cuenta deshabilitada no puede iniciar sesión.
+//   buscarPorUsuario exige estado = 1: una cuenta deshabilitada no puede
+//   iniciar sesión.
 //
 //   Se filtra en el SQL y no en el controller a propósito. Así el
 //   controller devuelve el mismo "usuario o contraseña incorrectos" que
 //   para una cuenta inexistente, sin revelar que la cuenta existe pero está
 //   bloqueada — que es justo lo que un atacante querría confirmar.
 //
-//   fn_camaras_usuario también valida estado = 1, así que una sesión ya
-//   abierta que se deshabilite se queda sin cámaras visibles en cuanto
-//   refresque el perfil.
+// v4 · ACCESOS POR USUARIO
+//   El acceso ya no sale del rol: lo asigna el admin a cada usuario.
+//     es_admin   usuarios.es_admin            acceso a todo
+//     zonas      fn_zonas_usuario(id)         admin: todas las activas
+//     camaras    fn_camaras_usuario(id)       admin: todas las activas
+//   Los módulos y acciones los entrega GET /permisos/mios.
+//   El rol (r.tipo) se sigue devolviendo solo como el PUESTO que se muestra.
 //
-// v3 · ZONA
-//   La zona del empleado sale del catálogo zonas (empleados.id_zona). Se
-//   devuelve id_zona y, como "zona", el nombre (CHIAPAS / COLIMA / TABASCO)
-//   para que el frontend siga mostrando el texto como antes.
+//   id_zona / zona del EMPLEADO se conservan para mostrar dónde trabaja la
+//   persona; NO deciden qué ve. Lo que ve lo deciden "zonas" y "camaras".
+//
+//   La restricción real vive en el backend (verifyToken + cargarAlcance);
+//   estos datos son para que el frontend muestre avisos y filtros.
 // ============================================================================
+
+const COLUMNAS_CUENTA = `
+            u.id_usuario,
+            u.usuario,
+            u.id_role,
+            u.estado,
+            u.es_admin,
+            r.tipo              AS rol,
+            u.id_empleado,
+            e.nombre            AS nombre_empleado,
+            e.apellidos         AS apellidos_empleado,
+            e.turno,
+            e.id_zona,
+            z.nombre            AS zona,
+            fn_zonas_usuario(u.id_usuario)   AS zonas,
+            fn_camaras_usuario(u.id_usuario) AS camaras`;
 
 /**
  * Busca un usuario HABILITADO por su nombre de cuenta.
@@ -38,22 +60,7 @@ const buscarPorUsuario = async (usuario) => {
     const result = await db.query(
         `
         SELECT
-            u.id_usuario,
-            u.usuario,
-            u.password_hash,
-            u.id_role,
-            u.estado,
-            r.tipo              AS rol,
-            u.id_empleado,
-            e.nombre            AS nombre_empleado,
-            e.apellidos         AS apellidos_empleado,
-            e.turno,
-            e.id_zona,
-            z.nombre            AS zona,
-            -- Cámaras visibles según el rol y sus asignaciones vigentes.
-            -- El frontend las usa para mostrar avisos del tipo
-            -- "solo ves tus cámaras"; la restricción real vive en el backend.
-            fn_camaras_usuario(u.id_usuario) AS camaras
+            u.password_hash,${COLUMNAS_CUENTA}
         FROM usuarios u
         JOIN roles     r ON r.id_role     = u.id_role
         JOIN empleados e ON e.id_empleado = u.id_empleado
@@ -77,19 +84,7 @@ const buscarPorUsuario = async (usuario) => {
 const getPerfil = async (id_usuario) => {
     const result = await db.query(
         `
-        SELECT
-            u.id_usuario,
-            u.usuario,
-            u.id_role,
-            u.estado,
-            r.tipo              AS rol,
-            u.id_empleado,
-            e.nombre            AS nombre_empleado,
-            e.apellidos         AS apellidos_empleado,
-            e.turno,
-            e.id_zona,
-            z.nombre            AS zona,
-            fn_camaras_usuario(u.id_usuario) AS camaras
+        SELECT${COLUMNAS_CUENTA}
         FROM usuarios u
         JOIN roles     r ON r.id_role     = u.id_role
         JOIN empleados e ON e.id_empleado = u.id_empleado
