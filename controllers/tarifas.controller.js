@@ -1,7 +1,6 @@
 import { db } from "../database/connection.database.js";
 import m from "../models/tarifas.model.js";
 import { zonasActuales } from "../utils/contextoZona.js";
-
 // ============================================================================
 // RUTAS Y TARIFAS
 // ============================================================================
@@ -22,8 +21,11 @@ import { zonasActuales } from "../utils/contextoZona.js";
 //   · Si algún flete ya la usa: no cambia monto ni fecha de inicio, ni se borra.
 //   · El tipo de unidad no se corrige: si se capturó mal, se borra (si nadie
 //     la usa) o se termina y se captura la correcta.
+//
+// Permisos para el front (/catalogos):
+//   puede_editar  cat_tarifas.editar   Nueva, Corregir, Nuevo monto
+//   puede_baja    cat_tarifas.baja     Terminar, Borrar
 // ============================================================================
-
 class ErrorNegocio extends Error {
     constructor(mensaje, status = 409) {
         super(mensaje);
@@ -33,15 +35,12 @@ class ErrorNegocio extends Error {
 const falla = (mensaje, status) => {
     throw new ErrorNegocio(mensaje, status);
 };
-
 const UNIDAD = { 1: "sencillo", 2: "full" };
 const pesos = (v) => Number(v).toLocaleString("es-MX", { style: "currency", currency: "MXN" });
 const fecha = (f) => (f ? `${f.slice(8, 10)}/${f.slice(5, 7)}/${f.slice(0, 4)}` : "sin fin");
 const FIN = "9999-12-31";
-
 // ¿Se cruzan dos vigencias? (hasta null = sin fin)
 const traslapa = (a, b) => a.vigente_desde <= (b.vigente_hasta ?? FIN) && b.vigente_desde <= (a.vigente_hasta ?? FIN);
-
 const responder = (res, error, contexto) => {
     if (error instanceof ErrorNegocio) return res.status(error.status).json({ error: error.message });
     console.error(`Error al ${contexto}:`, error);
@@ -52,7 +51,6 @@ const responder = (res, error, contexto) => {
     if (["23514", "P0001"].includes(error.code)) return res.status(409).json({ error: `La BD rechazó el dato: ${error.message}` });
     res.status(500).json({ error: `Error al ${contexto}` });
 };
-
 const enTransaccion = async (fn) => {
     const client = await db.connect();
     try {
@@ -67,29 +65,28 @@ const enTransaccion = async (fn) => {
         client.release();
     }
 };
-
 const validarZona = (id_zona) => {
     const z = zonasActuales();
     if (z !== null && !z.includes(Number(id_zona))) falla("Solo puedes capturar tarifas de tu zona", 403);
 };
-
 const tomarTarifa = async (client, id) => {
     const t = await m.getById(client, id);
     if (!t) falla("Tarifa no encontrada", 404);
     await m.bloquearRuta(client, t.id_zona, t.id_cc, t.tipo_unidad);
     return t;
 };
-
 // ----------------------------------------------------------------------------
-
 const getCatalogos = async (req, res) => {
     try {
-        res.status(200).json({ ...(await m.getCatalogos()), puede_editar: Boolean(req.puedeEditarTarifas) });
+        res.status(200).json({
+            ...(await m.getCatalogos()),
+            puede_editar: Boolean(req.puedeEditarTarifas),
+            puede_baja: Boolean(req.puedeBajaTarifas)
+        });
     } catch (error) {
         responder(res, error, "obtener los catálogos de tarifas");
     }
 };
-
 const listar = async (req, res) => {
     try {
         res.status(200).json(await m.listar(req.filtros));
@@ -97,7 +94,6 @@ const listar = async (req, res) => {
         responder(res, error, "obtener las tarifas");
     }
 };
-
 const getSinTarifa = async (req, res) => {
     try {
         res.status(200).json(await m.getSinTarifa(req.filtros));
@@ -105,7 +101,6 @@ const getSinTarifa = async (req, res) => {
         responder(res, error, "obtener las rutas sin tarifa");
     }
 };
-
 const crear = async (req, res) => {
     try {
         const d = req.body;
@@ -114,7 +109,6 @@ const crear = async (req, res) => {
             if (!(await m.existeZona(client, d.id_zona))) falla("La zona no existe o está dada de baja");
             if (!(await m.existeCedis(client, d.id_cc))) falla("El CEDIS no existe o está dado de baja");
             await m.bloquearRuta(client, d.id_zona, d.id_cc, d.tipo_unidad);
-
             const ruta = await m.getTarifasRuta(client, d.id_zona, d.id_cc, d.tipo_unidad);
             const posterior = ruta.find((t) => t.vigente_desde >= d.vigente_desde);
             if (posterior) {
@@ -122,7 +116,6 @@ const crear = async (req, res) => {
                     `Ya hay una tarifa de ${UNIDAD[d.tipo_unidad]} de ${pesos(posterior.monto)} desde el ${fecha(posterior.vigente_desde)}: corrígela en lugar de crear otra`
                 );
             }
-
             const avisos = [];
             const anterior = ruta[ruta.length - 1];
             if (anterior && traslapa(anterior, d)) {
@@ -131,7 +124,6 @@ const crear = async (req, res) => {
                     `La tarifa anterior de ${UNIDAD[d.tipo_unidad]} de ${pesos(anterior.monto)} quedó vigente hasta el ${fecha(cerrada.vigente_hasta)}.`
                 );
             }
-
             const nueva = await m.insertar(client, d, req.id_usuario);
             return { nueva, avisos };
         });
@@ -140,14 +132,12 @@ const crear = async (req, res) => {
         responder(res, error, "guardar la tarifa");
     }
 };
-
 const corregir = async (req, res) => {
     try {
         const d = req.body;
         const avisos = await enTransaccion(async (client) => {
             const t = await tomarTarifa(client, req.params.id);
             validarZona(t.id_zona);
-
             if (t.usos > 0) {
                 if (Number(d.monto) !== Number(t.monto) || d.vigente_desde !== t.vigente_desde) {
                     falla(
@@ -155,7 +145,6 @@ const corregir = async (req, res) => {
                     );
                 }
             }
-
             const otras = (await m.getTarifasRuta(client, t.id_zona, t.id_cc, t.tipo_unidad)).filter(
                 (o) => o.id_tarifa !== t.id_tarifa
             );
@@ -163,7 +152,6 @@ const corregir = async (req, res) => {
             if (choca) {
                 falla(`Se cruza con la tarifa de ${pesos(choca.monto)} (${fecha(choca.vigente_desde)} a ${fecha(choca.vigente_hasta)})`);
             }
-
             await m.actualizar(client, t.id_tarifa, d, req.id_usuario);
             return t.usos > 0 ? [] : ["Los fletes en borrador toman el monto nuevo cuando se vuelven a guardar."];
         });
@@ -172,7 +160,6 @@ const corregir = async (req, res) => {
         responder(res, error, "corregir la tarifa");
     }
 };
-
 const terminar = async (req, res) => {
     try {
         const { vigente_hasta } = req.body;
@@ -189,7 +176,6 @@ const terminar = async (req, res) => {
         responder(res, error, "terminar la tarifa");
     }
 };
-
 const eliminar = async (req, res) => {
     try {
         await enTransaccion(async (client) => {
@@ -203,5 +189,4 @@ const eliminar = async (req, res) => {
         responder(res, error, "borrar la tarifa");
     }
 };
-
 export const tarifasController = { getCatalogos, listar, getSinTarifa, crear, corregir, terminar, eliminar };

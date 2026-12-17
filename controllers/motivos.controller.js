@@ -1,6 +1,5 @@
 import { db } from "../database/connection.database.js";
 import m from "../models/motivos.model.js";
-
 // ============================================================================
 // MOTIVOS DE DESVIACIÓN
 // ============================================================================
@@ -22,8 +21,11 @@ import m from "../models/motivos.model.js";
 //     "Sin motivo del que dependan").
 //   · Nombre único dentro del mismo nivel.
 //   · Usado en fletes o con hijos: no se borra, se da de baja.
+//
+// Permisos para el front (listado):
+//   puede_editar  cat_motivos.editar   Nuevo, Editar, Enlazar
+//   puede_baja    cat_motivos.baja     Baja/Reactivar, Borrar
 // ============================================================================
-
 class ErrorNegocio extends Error {
     constructor(mensaje, status = 409) {
         super(mensaje);
@@ -33,9 +35,7 @@ class ErrorNegocio extends Error {
 const falla = (mensaje, status = 409) => {
     throw new ErrorNegocio(mensaje, status);
 };
-
 const NIVEL = { 1: "nivel 1", 2: "nivel 2", 3: "nivel 3" };
-
 const responder = (res, error, contexto) => {
     if (error instanceof ErrorNegocio) return res.status(error.status).json({ error: error.message });
     console.error(`Error al ${contexto}:`, error);
@@ -44,7 +44,6 @@ const responder = (res, error, contexto) => {
     if (["23514", "P0001"].includes(error.code)) return res.status(409).json({ error: `La BD rechazó el dato: ${error.message}` });
     res.status(500).json({ error: `Error al ${contexto}` });
 };
-
 const enTransaccion = async (req, fn) => {
     const client = await db.connect();
     try {
@@ -60,7 +59,6 @@ const enTransaccion = async (req, fn) => {
         client.release();
     }
 };
-
 const validarPadres = async (client, nivel, padres) => {
     if (!padres.length) falla(`Elige al menos un motivo de ${NIVEL[nivel - 1]} del que dependa`, 400);
     const validos = await m.getActivosDeNivel(client, padres, nivel - 1);
@@ -68,17 +66,18 @@ const validarPadres = async (client, nivel, padres) => {
         falla(`Algún padre no existe, está dado de baja o no es de ${NIVEL[nivel - 1]}`);
     }
 };
-
 // ----------------------------------------------------------------------------
-
 const listar = async (req, res) => {
     try {
-        res.status(200).json({ motivos: await m.listar(), puede_editar: Boolean(req.puedeEditarMotivos) });
+        res.status(200).json({
+            motivos: await m.listar(),
+            puede_editar: Boolean(req.puedeEditarMotivos),
+            puede_baja: Boolean(req.puedeBajaMotivos)
+        });
     } catch (error) {
         responder(res, error, "obtener los motivos");
     }
 };
-
 const crear = async (req, res) => {
     try {
         const { nivel, nombre, padres } = req.body;
@@ -94,7 +93,6 @@ const crear = async (req, res) => {
         responder(res, error, "crear el motivo");
     }
 };
-
 const actualizar = async (req, res) => {
     try {
         const { nombre, padres } = req.body;
@@ -103,10 +101,8 @@ const actualizar = async (req, res) => {
             if (!actual) falla("Motivo no encontrado", 404);
             const nivel = Number(actual.nivel);
             if (await m.nombreOcupado(client, nivel, nombre, actual.id_motivo)) falla(`Ya existe "${nombre}" en ${NIVEL[nivel]}`);
-
             await m.renombrar(client, actual.id_motivo, nombre);
             if (nivel === 1) return [];
-
             await validarPadres(client, nivel, padres);
             await m.reemplazarPadres(client, actual.id_motivo, padres);
             return actual.usos > 0 ? [`${actual.usos} flete(s) ya lo usan: verán el nombre nuevo.`] : [];
@@ -116,7 +112,6 @@ const actualizar = async (req, res) => {
         responder(res, error, "actualizar el motivo");
     }
 };
-
 // Enlaza motivos que ya existen como hijos de este padre
 const enlazarHijos = async (req, res) => {
     try {
@@ -127,7 +122,6 @@ const enlazarHijos = async (req, res) => {
             const nivel = Number(padre.nivel);
             if (nivel === 3) falla("Un motivo de nivel 3 no lleva motivos debajo");
             if (Number(padre.estado) !== 1) falla(`"${padre.nombre}" está dado de baja: reactívalo para enlazarle motivos`);
-
             const actuales = await m.getIdsHijos(client, padre.id_motivo);
             const nuevos = hijos.filter((h) => !actuales.includes(h));
             if (nuevos.length) {
@@ -136,14 +130,11 @@ const enlazarHijos = async (req, res) => {
                     falla(`Algún motivo no existe, está dado de baja o no es de ${NIVEL[nivel + 1]}`);
                 }
             }
-
             const quitados = actuales.filter((h) => !hijos.includes(h));
             const sinPadre = quitados.length ? await m.getQuedanSinPadre(client, padre.id_motivo, quitados) : [];
-
             await m.reemplazarHijos(client, padre.id_motivo, hijos);
             return { padre, agregados: nuevos.length, quitados: quitados.length, sinPadre };
         });
-
         const avisos = [];
         if (r.sinPadre.length) {
             avisos.push(
@@ -161,7 +152,6 @@ const enlazarHijos = async (req, res) => {
         responder(res, error, "enlazar los motivos");
     }
 };
-
 const cambiarEstado = async (req, res) => {
     try {
         const { estado } = req.body;
@@ -182,7 +172,6 @@ const cambiarEstado = async (req, res) => {
         responder(res, error, "cambiar el estado del motivo");
     }
 };
-
 const eliminar = async (req, res) => {
     try {
         const nombre = await enTransaccion(req, async (client) => {
@@ -199,5 +188,4 @@ const eliminar = async (req, res) => {
         responder(res, error, "borrar el motivo");
     }
 };
-
 export const motivosController = { listar, crear, actualizar, enlazarHijos, cambiarEstado, eliminar };
