@@ -1,5 +1,27 @@
 import { aFechaISO, esFechaFutura } from "../utils/fechas.js";
 
+// ---- Evidencia (v3) ----
+// Aquí solo se revisa la FORMA: [{ token_carga, item_id }]. Que sean 4, del
+// usuario, del grupo correcto y que existan en el almacenamiento lo revisa
+// verificarEvidenciasRecepcion en el controller.
+const MAX_EVIDENCIAS = 10;
+const leerEvidencias = (lista) => {
+    if (!Array.isArray(lista) || lista.length === 0) {
+        return { error: "Faltan las fotos de evidencia de la recepción (4 obligatorias)" };
+    }
+    if (lista.length > MAX_EVIDENCIAS) return { error: "Demasiadas fotos de evidencia" };
+    const limpias = [];
+    for (const [i, e] of lista.entries()) {
+        const token = typeof e?.token_carga === "string" ? e.token_carga.trim() : "";
+        const item = typeof e?.item_id === "string" ? e.item_id.trim() : "";
+        if (!token || !item || token.length > 4000 || item.length > 1024) {
+            return { error: `Foto ${i + 1}: datos de la evidencia incompletos. Vuelve a tomarla.` };
+        }
+        limpias.push({ token_carga: token, item_id: item });
+    }
+    return { valor: limpias };
+};
+
 // ============================================================================
 // VALIDACIONES DE RECEPCIONES
 // ============================================================================
@@ -346,13 +368,17 @@ export const validarRecepcionLote = (req, res, next) => {
         });
     }
 
+    const ev = leerEvidencias(req.body?.evidencias);
+    if (ev.error) return res.status(400).json({ error: ev.error });
+
     req.body = {
         fecha_recepcion: fecha,
         hora_recepcion: String(hora_recepcion),
         id_camara: camaraNum,
         temperatura: temp.valor,
         observaciones: observaciones ? String(observaciones).trim() : null,
-        lineas: limpias
+        lineas: limpias,
+        evidencias: ev.valor
     };
     next();
 };
@@ -418,6 +444,9 @@ export const validarNoPlaneado = (req, res, next) => {
         limpias.push({ id_sku, id_cc, cajas, tarimas, codigo_lote: lote });
     }
 
+    const ev = leerEvidencias(b.evidencias);
+    if (ev.error) return res.status(400).json({ error: ev.error.replace("de la recepción", "de lo no planeado") });
+
     req.body = {
         id_produccion_origen: idOrigen,
         fecha_recepcion: fecha,
@@ -425,7 +454,8 @@ export const validarNoPlaneado = (req, res, next) => {
         id_camara: camaraNum,
         temperatura: temp.valor,
         motivo,
-        lineas: limpias
+        lineas: limpias,
+        evidencias: ev.valor
     };
     next();
 };

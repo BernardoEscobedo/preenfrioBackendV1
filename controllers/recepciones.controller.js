@@ -2,6 +2,35 @@ import { db } from "../database/connection.database.js";
 import recepcionesModel from "../models/recepciones.model.js";
 import produccionModel from "../models/produccion.model.js";
 import camarasModel from "../models/camaras.model.js";
+import {
+    verificarEvidenciasRecepcion,
+    registrarEvidenciasRecepcion,
+    GRUPOS
+} from "./recepcionEvidencias.controller.js";
+import { ErrorEvidencia } from "./despachoEvidencias.controller.js";
+
+// ============================================================================
+// v3 · EVIDENCIA DE RECEPCIÓN OBLIGATORIA
+//   /lote         exige 4 fotos (grupo 1) en Completa, Parcial y No llegó
+//   /no-planeada  exige 4 fotos MÁS (grupo 2)
+//   Se verifican ANTES de abrir la transacción y se registran DENTRO de
+//   ella: si la recepción no se guarda, tampoco la evidencia.
+// ============================================================================
+
+/** Verifica las fotos o responde el error. Devuelve la lista o null. */
+const evidenciasOError = async (req, res, grupo) => {
+    try {
+        return await verificarEvidenciasRecepcion(req.body.evidencias, { id_usuario: req.id_usuario, grupo });
+    } catch (e) {
+        if (e instanceof ErrorEvidencia) {
+            res.status(e.status).json({ error: e.message });
+            return null;
+        }
+        console.error("Error al verificar la evidencia de recepción:", e);
+        res.status(500).json({ error: "No se pudieron verificar las fotos de la recepción" });
+        return null;
+    }
+};
 
 // ============================================================================
 // RECEPCIONES
@@ -659,6 +688,10 @@ const recibirLote = async (req, res) => {
         lineas
     } = req.body;
 
+    // ---- Evidencia: 4 fotos, antes de tocar la BD ----
+    const evidencias = await evidenciasOError(req, res, GRUPOS.PLANEADO);
+    if (!evidencias) return;
+
     const client = await db.connect();
 
     try {
@@ -774,7 +807,15 @@ const recibirLote = async (req, res) => {
             }
         }
 
-        // ---- 3) Qué hicieron los triggers ----
+        // ---- 3) Evidencia (misma transacción) ----
+        await registrarEvidenciasRecepcion(client, evidencias, {
+            ids_produccion: lineas.map((l) => l.id_produccion),
+            ids_recepcion: insertadas,
+            id_camara: id_camara ?? porId.get(lineas[0].id_produccion)?.id_camara ?? null,
+            id_usuario: req.id_usuario
+        });
+
+        // ---- 4) Qué hicieron los triggers ----
         const resultado = await recepcionesModel.getResultadoRecepciones(client, insertadas);
         const recepPorLinea = new Map(resultado.map((r) => [Number(r.id_produccion), r]));
 
@@ -837,6 +878,7 @@ const recibirLote = async (req, res) => {
         });
     } catch (error) {
         await client.query("ROLLBACK");
+        if (error instanceof ErrorEvidencia) return res.status(error.status).json({ error: error.message });
         console.error("Error al recibir el lote:", error);
         if (responderErrorBD(res, error)) return;
         res.status(500).json({ error: "Error al registrar la recepción. No se guardó nada." });
@@ -972,6 +1014,11 @@ const getCatalogosNoPlaneada = async (req, res) => {
 // POST /api/preenfrio/recepciones/no-planeada
 const recibirNoPlaneado = async (req, res) => {
     const { id_produccion_origen, fecha_recepcion, hora_recepcion, id_camara, temperatura, motivo, lineas } = req.body;
+
+    // ---- Evidencia: 4 fotos MÁS de lo no planeado ----
+    const evidencias = await evidenciasOError(req, res, GRUPOS.NO_PLANEADO);
+    if (!evidencias) return;
+
     const client = await db.connect();
     try {
         await client.query("BEGIN");
@@ -1064,6 +1111,14 @@ const recibirNoPlaneado = async (req, res) => {
             creadas.push({ ...nueva, codigo_sku: codigoSku.get(l.id_sku), cajas: l.cajas, tarimas: l.tarimas });
         }
 
+        // ---- Evidencia de lo no planeado (misma transacción) ----
+        await registrarEvidenciasRecepcion(client, evidencias, {
+            ids_produccion: [Number(origen.id_produccion), ...creadas.map((x) => Number(x.id_produccion))],
+            ids_recepcion: insertadas,
+            id_camara: destino,
+            id_usuario: req.id_usuario
+        });
+
         const resultado = await recepcionesModel.getResultadoRecepciones(client, insertadas);
         await client.query("COMMIT");
 
@@ -1084,6 +1139,7 @@ const recibirNoPlaneado = async (req, res) => {
         });
     } catch (error) {
         await client.query("ROLLBACK");
+        if (error instanceof ErrorEvidencia) return res.status(error.status).json({ error: error.message });
         console.error("Error al recibir lo no planeado:", error);
         if (responderErrorBD(res, error)) return;
         res.status(500).json({ error: "Error al registrar lo no planeado. No se guardó nada." });

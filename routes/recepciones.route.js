@@ -16,6 +16,10 @@ import {
     validarCamaraEnAlcance
 } from "../middlewares/alcance.middleware.js";
 import { verifyToken, requierePermiso } from "../middlewares/jwt.middleware.js";
+import {
+    recepcionEvidenciasController as ev,
+    validarSesionEvidenciaRecepcion
+} from "../controllers/recepcionEvidencias.controller.js";
 
 const router = Router();
 
@@ -77,6 +81,19 @@ router.patch("/cierres/:id/reabrir", ...reabrir, validarIdCierre, validarReapert
 // una transacción.
 router.get("/no-planeada/catalogos/:id", ...noPlaneado, validarIdLinea, recepcionesController.getCatalogosNoPlaneada);
 router.post("/no-planeada", ...noPlaneado, validarNoPlaneado, validarCamaraEnAlcance("body"), recepcionesController.recibirNoPlaneado);
+
+// ---- Evidencia de recepción (v3) ----  (prefijos fijos ANTES de "/:id")
+// Una sesión de carga por foto. El registro se hace al recibir (/lote o
+// /no-planeada), en la misma transacción.
+router.post(
+    "/evidencias/sesion",
+    verifyToken,
+    requierePermiso("recepciones.recibir", "recepciones.recibir_no_planeado"),
+    validarSesionEvidenciaRecepcion,
+    ev.crearSesion
+);
+router.get("/evidencias/produccion/:id_produccion", ...ver, ev.listar);
+router.get("/evidencias/archivo/:id_evidencia/url", ...ver, ev.obtenerUrl);
 
 router.get("/", ...ver, recepcionesController.getRecepciones);
 
